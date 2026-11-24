@@ -1,0 +1,21 @@
+# Environment and secrets
+.env
+*.key
+*.pem
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Node / Frontend
+node_modules/
+dist/
+build/
+.vite/
+
+# System files
+.DS_Store
+Thumbs.db
+.vscode/
