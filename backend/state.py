@@ -1,0 +1,166 @@
+"""
+state.py — Cattle state and herd status recalculation logic.
+
+Computes the dynamic state of an animal taking into account:
+1. Base registry snapshot (status, current_group, import date)
+2. Cutoff date (as_of): future events (> as_of) do NOT determine current state
+3. Undated events (event_date is NULL): shown separately, do NOT determine state
+4. Confirmed movement events within active import/manual scope
+5. Confirmed exit events within active import/manual scope
+6. Contradictions (events occurring after confirmed exit, status conflicts)
+"""
+
+import json
+from datetime import datetime, timezone
+from importer import classify_status
+
+
+def compute_animal_state(
+    db,
+    animal_id: str,
+    base_snapshot: dict | None = None,
+    as_of: str | None = None,
+    import_id: str | None = None,
+) -> dict:
+    """
+    Compute current state of an animal up to `as_of` date.
+
+    Parameters:
+    - animal_id: UUID of the animal
+    - base_snapshot: registry snapshot dict (from animal_snapshots)
+    - as_of: ISO cutoff date (YYYY-MM-DD). If None, defaults to current UTC date.
+    - import_id: optional scope of import. If provided, considers events from this import + manual events.
+    """
+    contradictions = []
+    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cutoff_date = as_of or today_iso
+
+    # 1. Base values from registry snapshot if present
+    base_group = base_snapshot.get("current_group") if base_snapshot else "Не указана"
+    raw_status = base_snapshot.get("status") if base_snapshot else "Не указан"
+    base_category = classify_status(raw_status)
+
+    # 2. Query dated, confirmed events up to cutoff_date
+    sql = """
+        SELECT type, event_date, data_json, source, import_id
+        FROM events
+        WHERE animal_id=?
+          AND resolution_status='resolved'
+          AND event_date IS NOT NULL
+          AND event_date != ''
+          AND event_date <= ?
+    """
+    params = [animal_id, cutoff_date]
+    if import_id:
+        sql += " AND (import_id=? OR source='manual')"
+        params.append(import_id)
+
+    sql += " ORDER BY event_date ASC, id ASC"
+    events = db.execute(sql, params).fetchall()
+
+    computed_group = base_group or "Не указана"
+    last_movement = None
+    exit_details = None
+
+    for ev in events:
+        ev_type = ev["type"]
+        ev_date = ev["event_date"]
+        data = json.loads(ev["data_json"] or "{}")
+
+        if ev_type == "movement":
+            to_grp = (
+                data.get("Куда")
+                or data.get("to_group")
+                or data.get("toGroup")
+                or data.get("destination")
+            )
+            from_grp = (
+                data.get("Откуда")
+                or data.get("from_group")
+                or data.get("fromGroup")
+            )
+            if to_grp and str(to_grp).strip():
+                computed_group = str(to_grp).strip()
+                last_movement = {
+                    "date": ev_date,
+                    "fromGroup": from_grp,
+                    "toGroup": computed_group,
+                    "source": ev["source"],
+                }
+
+        elif ev_type == "exit":
+            exit_type = (
+                data.get("Вид выбытия")
+                or data.get("exit_type")
+                or data.get("exitType")
+            )
+            reason = data.get("Причина") or data.get("reason")
+            exit_details = {
+                "date": ev_date,
+                "exitType": exit_type,
+                "reason": reason,
+                "source": ev["source"],
+            }
+
+    # 3. Determine status and category
+    if exit_details:
+        computed_status = f"Выбытие ({exit_details.get('exitType') or 'выбыла'})"
+        computed_category = "exited"
+    elif base_category == "exited":
+        computed_status = raw_status
+        computed_category = "exited"
+    elif base_category == "active":
+        computed_status = raw_status
+        computed_category = "active"
+    else:
+        computed_status = raw_status or "Не указан"
+        computed_category = "unknown"
+
+    # 4. Check for future events (> cutoff_date) and undated events
+    future_sql = """
+        SELECT COUNT(*) FROM events
+        WHERE animal_id=? AND resolution_status='resolved'
+          AND event_date > ?
+    """
+    future_params = [animal_id, cutoff_date]
+    if import_id:
+        future_sql += " AND (import_id=? OR source='manual')"
+        future_params.append(import_id)
+    future_count = db.execute(future_sql, future_params).fetchone()[0]
+
+    undated_sql = """
+        SELECT COUNT(*) FROM events
+        WHERE animal_id=? AND resolution_status='resolved'
+          AND (event_date IS NULL OR event_date = '')
+    """
+    undated_params = [animal_id]
+    if import_id:
+        undated_sql += " AND (import_id=? OR source='manual')"
+        undated_params.append(import_id)
+    undated_count = db.execute(undated_sql, undated_params).fetchone()[0]
+
+    if future_count > 0:
+        contradictions.append(
+            f"Имеются будущие события ({future_count}) после даты среза {cutoff_date}"
+        )
+
+    # 5. Check for contradictions: events after exit
+    if exit_details and exit_details.get("date"):
+        exit_dt = exit_details["date"]
+        for ev in events:
+            if ev["type"] != "exit" and ev["event_date"] and ev["event_date"] > exit_dt:
+                contradictions.append(
+                    f"Событие «{ev['type']}» от {ev['event_date']} зафиксировано ПОСЛЕ выбытия ({exit_dt})"
+                )
+
+    return {
+        "status": computed_status,
+        "statusCategory": computed_category,
+        "currentGroup": computed_group,
+        "asOfDate": cutoff_date,
+        "lastMovement": last_movement,
+        "exitDetails": exit_details,
+        "undatedEventsCount": undated_count,
+        "futureEventsCount": future_count,
+        "contradictions": contradictions,
+    }

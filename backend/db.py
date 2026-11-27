@@ -1,99 +1,499 @@
+"""
+db.py — database connection and schema initialisation for BoviD.
+
+Schema version: 2
+"""
 import sqlite3
 from pathlib import Path
 
-
 DB_PATH = Path(__file__).with_name("bovid.db")
 
+# ---------------------------------------------------------------------------
+# Schema — created with IF NOT EXISTS so reruns are idempotent.
+# Column additions are handled by _migrate() below.
+# ---------------------------------------------------------------------------
+_SCHEMA_V1 = """
+PRAGMA journal_mode=WAL;
 
-def connect():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    return connection
+-- ── Imports ────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS imports (
+    id            TEXT PRIMARY KEY,
+    file_name     TEXT NOT NULL,
+    file_hash     TEXT,                   -- SHA-256 of the uploaded bytes
+    status        TEXT NOT NULL,          -- processing | completed | failed
+    importer_ver  TEXT NOT NULL DEFAULT '2',
+    imported_at   TEXT NOT NULL,
+    counts_json   TEXT NOT NULL DEFAULT '{}',
+    problems_json TEXT NOT NULL DEFAULT '{}'  -- {sheet: "SHEET_NOT_FOUND"}
+);
+
+-- ── Source rows (raw Excel data, never altered) ────────────────────────────
+CREATE TABLE IF NOT EXISTS source_rows (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id   TEXT    NOT NULL,
+    sheet_name  TEXT    NOT NULL,
+    source_row  INTEGER NOT NULL,
+    values_json TEXT    NOT NULL,
+    FOREIGN KEY(import_id) REFERENCES imports(id)
+);
+CREATE INDEX IF NOT EXISTS idx_source_rows_import ON source_rows(import_id);
+CREATE INDEX IF NOT EXISTS idx_source_rows_sheet  ON source_rows(import_id, sheet_name);
+
+-- ── Permanent animal identities ────────────────────────────────────────────
+-- animal_id is stable across imports.  One row per unique real animal.
+CREATE TABLE IF NOT EXISTS animals (
+    id               TEXT PRIMARY KEY,  -- UUID, permanent
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+-- ── Animal identifiers ─────────────────────────────────────────────────────
+-- Multiple identifiers per animal; multiple imports may add new ones.
+CREATE TABLE IF NOT EXISTS animal_identifiers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    animal_id    TEXT    NOT NULL,
+    import_id    TEXT    NOT NULL,     -- which import added this identifier
+    id_type      TEXT    NOT NULL,     -- inj | inventory | name
+    value        TEXT    NOT NULL,
+    source_sheet TEXT,
+    source_row   INTEGER,
+    source_row_id INTEGER,
+    FOREIGN KEY(animal_id) REFERENCES animals(id),
+    FOREIGN KEY(import_id) REFERENCES imports(id),
+    FOREIGN KEY(source_row_id) REFERENCES source_rows(id)
+);
+-- Unique only for inj — inventory numbers may repeat across multiple animals
+CREATE UNIQUE INDEX IF NOT EXISTS idx_anident_inj_value
+    ON animal_identifiers(value) WHERE id_type='inj';
+-- Prevent duplicate assertions for the exact same animal-type-value tuple
+CREATE UNIQUE INDEX IF NOT EXISTS idx_anident_animal_type_val
+    ON animal_identifiers(animal_id, id_type, value);
+CREATE INDEX IF NOT EXISTS idx_anident_type_value
+    ON animal_identifiers(id_type, value);
+CREATE INDEX IF NOT EXISTS idx_anident_animal ON animal_identifiers(animal_id);
+
+-- ── Animal snapshots (one per import) ─────────────────────────────────────
+-- Snapshot of fields from the registry for a given import.
+CREATE TABLE IF NOT EXISTS animal_snapshots (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    animal_id        TEXT    NOT NULL,
+    import_id        TEXT    NOT NULL,
+    inventory_number TEXT,
+    inj              TEXT,
+    name             TEXT,
+    sex              TEXT,
+    breed            TEXT,
+    birth_date       TEXT,
+    mother           TEXT,
+    father           TEXT,
+    origin           TEXT,
+    status           TEXT,
+    current_group    TEXT,
+    missing_json     TEXT    NOT NULL DEFAULT '[]',
+    conflicts_json   TEXT    NOT NULL DEFAULT '{}',
+    source_row_id    INTEGER,
+    FOREIGN KEY(animal_id)   REFERENCES animals(id),
+    FOREIGN KEY(import_id)   REFERENCES imports(id),
+    FOREIGN KEY(source_row_id) REFERENCES source_rows(id)
+);
+CREATE INDEX IF NOT EXISTS idx_snapshot_animal ON animal_snapshots(animal_id);
+CREATE INDEX IF NOT EXISTS idx_snapshot_import ON animal_snapshots(import_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_snapshot_animal_import
+    ON animal_snapshots(animal_id, import_id);
+
+-- ── Events ────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS events (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id         TEXT    NOT NULL,
+    animal_id         TEXT,            -- NULL for unresolved events
+    type              TEXT    NOT NULL,
+    event_date        TEXT,
+    raw_date          TEXT,
+    data_json         TEXT    NOT NULL DEFAULT '{}',
+    source_sheet      TEXT    NOT NULL,
+    source_row        INTEGER NOT NULL DEFAULT 0,
+    source_row_id     INTEGER,
+    source            TEXT    NOT NULL DEFAULT 'excel',  -- excel | manual
+    resolution_status TEXT    NOT NULL,  -- resolved | ambiguous | unresolved
+    resolution_method TEXT,              -- inj | inventory | inventory_name | name | manual
+    created_by        TEXT,
+    created_at        TEXT,
+    resolved_by       TEXT,
+    resolved_at       TEXT,
+    FOREIGN KEY(import_id)    REFERENCES imports(id),
+    FOREIGN KEY(animal_id)    REFERENCES animals(id),
+    FOREIGN KEY(source_row_id) REFERENCES source_rows(id)
+);
+CREATE INDEX IF NOT EXISTS idx_events_animal   ON events(animal_id);
+CREATE INDEX IF NOT EXISTS idx_events_import   ON events(import_id);
+CREATE INDEX IF NOT EXISTS idx_events_type     ON events(import_id, type);
+CREATE INDEX IF NOT EXISTS idx_events_date     ON events(animal_id, event_date);
+
+-- ── Bulls ─────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS bulls (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id TEXT NOT NULL,
+    code      TEXT,
+    name      TEXT,
+    breed     TEXT,
+    supplier  TEXT,
+    country   TEXT,
+    FOREIGN KEY(import_id) REFERENCES imports(id)
+);
+CREATE INDEX IF NOT EXISTS idx_bulls_import ON bulls(import_id);
+
+-- ── Data problems ─────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS problems (
+    id            TEXT PRIMARY KEY,
+    import_id     TEXT    NOT NULL,
+    animal_id     TEXT,
+    code          TEXT    NOT NULL,
+    severity      TEXT    NOT NULL,  -- error | warning | info
+    title         TEXT    NOT NULL,
+    message       TEXT    NOT NULL,
+    source_sheet  TEXT,
+    source_row    INTEGER,
+    source_row_id INTEGER,
+    details_json  TEXT    NOT NULL DEFAULT '{}',
+    resolved_at   TEXT,
+    resolved_by   TEXT,
+    resolution_note TEXT,
+    FOREIGN KEY(import_id)    REFERENCES imports(id),
+    FOREIGN KEY(animal_id)    REFERENCES animals(id),
+    FOREIGN KEY(source_row_id) REFERENCES source_rows(id)
+);
+CREATE INDEX IF NOT EXISTS idx_problems_import ON problems(import_id);
+CREATE INDEX IF NOT EXISTS idx_problems_animal ON problems(animal_id);
+CREATE INDEX IF NOT EXISTS idx_problems_code   ON problems(import_id, code);
+
+-- ── Manual event resolutions (persistent across reprocesses) ─────────────
+CREATE TABLE IF NOT EXISTS manual_event_resolutions (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_hash         TEXT,
+    source_sheet      TEXT NOT NULL,
+    source_row        INTEGER NOT NULL,
+    event_type        TEXT,
+    raw_date          TEXT,
+    raw_animal_ref    TEXT,
+    payload_hash      TEXT,
+    target_animal_id  TEXT NOT NULL,
+    resolved_by       TEXT NOT NULL,
+    resolved_at       TEXT NOT NULL,
+    resolution_note   TEXT,
+    created_by        TEXT,
+    is_superseded     INTEGER NOT NULL DEFAULT 0,
+    superseded_by     INTEGER REFERENCES manual_event_resolutions(id),
+    superseded_at     TEXT,
+    FOREIGN KEY(target_animal_id) REFERENCES animals(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mer_file_pos ON manual_event_resolutions(file_hash, source_sheet, source_row);
+CREATE INDEX IF NOT EXISTS idx_mer_payload ON manual_event_resolutions(source_sheet, payload_hash);
+CREATE INDEX IF NOT EXISTS idx_mer_active ON manual_event_resolutions(source_sheet, payload_hash) WHERE is_superseded = 0;
+
+-- ── Manual event resolution applications ──────────────────────────────────
+-- Tracks each individual application of a manual decision to a source row.
+-- Invariant: one decision cannot be applied to two distinct rows in the same import.
+CREATE TABLE IF NOT EXISTS manual_event_resolution_applications (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id      INTEGER NOT NULL REFERENCES manual_event_resolutions(id),
+    target_import_id TEXT    NOT NULL,
+    target_source_row_id INTEGER NOT NULL REFERENCES source_rows(id),
+    application_method TEXT  NOT NULL,  -- direct_manual | exact_source | unique_content_match
+    applied_at       TEXT    NOT NULL,
+    UNIQUE(target_source_row_id),               -- at most one active decision per source row
+    UNIQUE(decision_id, target_import_id)       -- one decision cannot apply to 2 rows in same import
+);
+CREATE INDEX IF NOT EXISTS idx_mera_decision ON manual_event_resolution_applications(decision_id);
+CREATE INDEX IF NOT EXISTS idx_mera_import ON manual_event_resolution_applications(target_import_id);
+
+-- ── Users ─────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS users (
+    id           TEXT PRIMARY KEY,
+    username     TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    role         TEXT NOT NULL,  -- operator | zootechnician | veterinarian | manager
+    created_at   TEXT NOT NULL
+);
+
+-- ── Auth tokens ───────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    token       TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
+
+-- ── Audit log ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    TEXT,
+    username   TEXT,
+    action     TEXT    NOT NULL,
+    entity     TEXT,
+    entity_id  TEXT,
+    details_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
+"""
 
 
-def init_db():
-    with connect() as db:
-        db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS imports (
-                id TEXT PRIMARY KEY,
-                file_name TEXT NOT NULL,
-                status TEXT NOT NULL,
-                imported_at TEXT NOT NULL,
-                counts_json TEXT NOT NULL,
-                problems_json TEXT NOT NULL
-            );
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    """Return a connection with WAL mode, FK enforcement, and Row factory."""
+    conn = sqlite3.connect(str(path or DB_PATH))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
 
-            CREATE TABLE IF NOT EXISTS staging_rows (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                import_id TEXT NOT NULL,
-                sheet_name TEXT NOT NULL,
-                source_row INTEGER NOT NULL,
-                values_json TEXT NOT NULL,
-                FOREIGN KEY(import_id) REFERENCES imports(id)
-            );
 
-            CREATE TABLE IF NOT EXISTS animals (
-                id TEXT PRIMARY KEY,
-                import_id TEXT NOT NULL,
-                inventory_number TEXT,
-                inj TEXT,
-                name TEXT,
-                sex TEXT,
-                breed TEXT,
-                birth_date TEXT,
-                mother TEXT,
-                father TEXT,
-                origin TEXT,
-                status TEXT,
-                current_group TEXT,
-                missing_json TEXT NOT NULL,
-                FOREIGN KEY(import_id) REFERENCES imports(id)
-            );
+def init_db(path: Path | None = None) -> None:
+    """Create all tables and run pending migrations."""
+    conn = sqlite3.connect(str(path or DB_PATH))
+    conn.row_factory = sqlite3.Row
+    conn.isolation_level = None  # Autocommit mode: PRAGMA foreign_keys=OFF takes effect immediately
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA_V1)
+        _migrate(conn)
+        conn.execute("PRAGMA foreign_keys=ON")
+    finally:
+        conn.close()
 
-            CREATE TABLE IF NOT EXISTS animal_aliases (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                animal_id TEXT,
-                alias_type TEXT NOT NULL,
-                alias_value TEXT NOT NULL,
-                FOREIGN KEY(animal_id) REFERENCES animals(id)
-            );
 
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                import_id TEXT NOT NULL,
-                animal_id TEXT,
-                type TEXT NOT NULL,
-                event_date TEXT,
-                raw_date TEXT,
-                data_json TEXT NOT NULL,
-                source_sheet TEXT NOT NULL,
-                source_row INTEGER NOT NULL,
-                source TEXT NOT NULL DEFAULT 'excel',
-                resolution_status TEXT NOT NULL,
-                FOREIGN KEY(import_id) REFERENCES imports(id),
-                FOREIGN KEY(animal_id) REFERENCES animals(id)
-            );
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns / indexes and migrate tables from older schema versions."""
+    old_tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
 
-            CREATE TABLE IF NOT EXISTS problems (
-                id TEXT PRIMARY KEY,
-                import_id TEXT NOT NULL,
-                animal_id TEXT,
-                code TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                title TEXT NOT NULL,
-                message TEXT NOT NULL,
-                source_sheet TEXT,
-                source_row INTEGER,
-                details_json TEXT NOT NULL,
-                FOREIGN KEY(import_id) REFERENCES imports(id),
-                FOREIGN KEY(animal_id) REFERENCES animals(id)
-            );
+    # 1. Staging rows → source_rows
+    if "staging_rows" in old_tables and "source_rows" in old_tables:
+        count = conn.execute("SELECT COUNT(*) FROM source_rows").fetchone()[0]
+        if count == 0:
+            conn.execute(
+                """INSERT INTO source_rows (import_id, sheet_name, source_row, values_json)
+                   SELECT import_id, sheet_name, source_row, values_json FROM staging_rows"""
+            )
 
-            CREATE INDEX IF NOT EXISTS idx_staging_import ON staging_rows(import_id);
-            CREATE INDEX IF NOT EXISTS idx_animals_import ON animals(import_id);
-            CREATE INDEX IF NOT EXISTS idx_alias_value ON animal_aliases(alias_value);
-            CREATE INDEX IF NOT EXISTS idx_events_animal ON events(animal_id);
-            CREATE INDEX IF NOT EXISTS idx_problems_import ON problems(import_id);
-            """
+    # 2. Imports table columns
+    imp_cols = {row[1] for row in conn.execute("PRAGMA table_info(imports)").fetchall()}
+    if "file_hash" not in imp_cols:
+        conn.execute("ALTER TABLE imports ADD COLUMN file_hash TEXT")
+    if "importer_ver" not in imp_cols:
+        conn.execute("ALTER TABLE imports ADD COLUMN importer_ver TEXT NOT NULL DEFAULT '2'")
+
+    # 3. Events table columns
+    if "events" in old_tables:
+        ev_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "resolution_method" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN resolution_method TEXT")
+        if "source_row_id" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN source_row_id INTEGER")
+        if "created_by" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN created_by TEXT")
+        if "created_at" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN created_at TEXT")
+        if "resolved_by" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN resolved_by TEXT")
+        if "resolved_at" not in ev_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN resolved_at TEXT")
+
+    # 4. Problems table columns
+    if "problems" in old_tables:
+        prob_cols = {row[1] for row in conn.execute("PRAGMA table_info(problems)").fetchall()}
+        if "source_row_id" not in prob_cols:
+            conn.execute("ALTER TABLE problems ADD COLUMN source_row_id INTEGER")
+        if "resolved_at" not in prob_cols:
+            conn.execute("ALTER TABLE problems ADD COLUMN resolved_at TEXT")
+        if "resolved_by" not in prob_cols:
+            conn.execute("ALTER TABLE problems ADD COLUMN resolved_by TEXT")
+        if "resolution_note" not in prob_cols:
+            conn.execute("ALTER TABLE problems ADD COLUMN resolution_note TEXT")
+
+    # 5. Animals table schema upgrade (legacy had NOT NULL import_id constraint)
+    if "animals" in old_tables:
+        an_cols = {row[1] for row in conn.execute("PRAGMA table_info(animals)").fetchall()}
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+        if "import_id" in an_cols:
+            # Clean SQLite table recreate: create new table, copy, drop old, rename new
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS _animals_new (
+                    id         TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            conn.execute(
+                f"""INSERT OR IGNORE INTO _animals_new (id, created_at, updated_at)
+                    SELECT id, '{now}', '{now}' FROM animals"""
+            )
+            conn.execute(
+                """INSERT OR IGNORE INTO animal_snapshots
+                   (animal_id, import_id, inventory_number, inj, name, sex, breed,
+                    birth_date, mother, father, origin, status, current_group, missing_json)
+                   SELECT id, import_id, inventory_number, inj, name, sex, breed,
+                          birth_date, mother, father, origin, status, current_group, missing_json
+                   FROM animals WHERE import_id IS NOT NULL"""
+            )
+            conn.execute("DROP TABLE animals")
+            conn.execute("ALTER TABLE _animals_new RENAME TO animals")
+        else:
+            if "created_at" not in an_cols:
+                conn.execute(f"ALTER TABLE animals ADD COLUMN created_at TEXT DEFAULT '{now}'")
+            if "updated_at" not in an_cols:
+                conn.execute(f"ALTER TABLE animals ADD COLUMN updated_at TEXT DEFAULT '{now}'")
+
+    # 6. Migrate animal_aliases into animal_identifiers
+    if "animal_aliases" in old_tables and "animal_identifiers" in old_tables:
+        ident_count = conn.execute("SELECT COUNT(*) FROM animal_identifiers").fetchone()[0]
+        if ident_count == 0:
+            conn.execute(
+                """INSERT OR IGNORE INTO animal_identifiers (animal_id, import_id, id_type, value)
+                   SELECT a.animal_id,
+                          COALESCE((SELECT import_id FROM animal_snapshots WHERE animal_id = a.animal_id LIMIT 1),
+                                   (SELECT id FROM imports LIMIT 1)),
+                          a.alias_type, a.alias_value
+                   FROM animal_aliases a"""
+            )
+
+    # 6b. Animal identifiers: drop global inventory unique index, add source provenance columns
+    if "animal_identifiers" in old_tables:
+        conn.execute("DROP INDEX IF EXISTS idx_anident_inv_value")
+        ident_cols = {row[1] for row in conn.execute("PRAGMA table_info(animal_identifiers)").fetchall()}
+        if "source_sheet" not in ident_cols:
+            conn.execute("ALTER TABLE animal_identifiers ADD COLUMN source_sheet TEXT")
+        if "source_row" not in ident_cols:
+            conn.execute("ALTER TABLE animal_identifiers ADD COLUMN source_row INTEGER")
+        if "source_row_id" not in ident_cols:
+            conn.execute("ALTER TABLE animal_identifiers ADD COLUMN source_row_id INTEGER")
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_anident_animal_type_val
+               ON animal_identifiers(animal_id, id_type, value)"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_anident_type_value
+               ON animal_identifiers(id_type, value)"""
+        )
+
+        # 6c. Recover missing INJs and inventory numbers from snapshots where unambiguous
+        if "animal_snapshots" in old_tables:
+            missing_injs = conn.execute(
+                """SELECT s.animal_id, s.import_id, s.inj, s.source_row_id
+                   FROM animal_snapshots s
+                   WHERE s.inj IS NOT NULL AND s.inj != ''
+                     AND NOT EXISTS (
+                         SELECT 1 FROM animal_identifiers i
+                         WHERE i.animal_id = s.animal_id AND i.id_type = 'inj'
+                     )"""
+            ).fetchall()
+            for r in missing_injs:
+                # Only restore if INJ is not already registered to a different animal
+                taken = conn.execute(
+                    "SELECT animal_id FROM animal_identifiers WHERE id_type='inj' AND value=?",
+                    (r["inj"],),
+                ).fetchone()
+                if not taken:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO animal_identifiers
+                           (animal_id, import_id, id_type, value, source_sheet, source_row_id)
+                           VALUES (?, ?, 'inj', ?, 'Реестр', ?)""",
+                        (r["animal_id"], r["import_id"], r["inj"], r["source_row_id"]),
+                    )
+
+            missing_invs = conn.execute(
+                """SELECT s.animal_id, s.import_id, s.inventory_number, s.source_row_id
+                   FROM animal_snapshots s
+                   WHERE s.inventory_number IS NOT NULL AND s.inventory_number != ''
+                     AND NOT EXISTS (
+                         SELECT 1 FROM animal_identifiers i
+                         WHERE i.animal_id = s.animal_id AND i.id_type = 'inventory' AND i.value = s.inventory_number
+                     )"""
+            ).fetchall()
+            for r in missing_invs:
+                conn.execute(
+                    """INSERT OR IGNORE INTO animal_identifiers
+                       (animal_id, import_id, id_type, value, source_sheet, source_row_id)
+                       VALUES (?, ?, 'inventory', ?, 'Реестр', ?)""",
+                    (r["animal_id"], r["import_id"], r["inventory_number"], r["source_row_id"]),
+                )
+
+        # 6d. Animal snapshots: conflicts_json column
+        if "animal_snapshots" in old_tables:
+            snap_cols = {row[1] for row in conn.execute("PRAGMA table_info(animal_snapshots)").fetchall()}
+            if "conflicts_json" not in snap_cols:
+                conn.execute("ALTER TABLE animal_snapshots ADD COLUMN conflicts_json TEXT NOT NULL DEFAULT '{}'")
+
+    # 6e. Ensure manual_event_resolutions exists
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS manual_event_resolutions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_hash         TEXT,
+            source_sheet      TEXT NOT NULL,
+            source_row        INTEGER NOT NULL,
+            event_type        TEXT,
+            raw_date          TEXT,
+            raw_animal_ref    TEXT,
+            payload_hash      TEXT,
+            target_animal_id  TEXT NOT NULL,
+            resolved_by       TEXT NOT NULL,
+            resolved_at       TEXT NOT NULL,
+            resolution_note   TEXT,
+            created_by        TEXT,
+            is_superseded     INTEGER NOT NULL DEFAULT 0,
+            superseded_by     INTEGER REFERENCES manual_event_resolutions(id),
+            superseded_at     TEXT,
+            FOREIGN KEY(target_animal_id) REFERENCES animals(id)
+        )"""
+    )
+    mer_cols = {row[1] for row in conn.execute("PRAGMA table_info(manual_event_resolutions)").fetchall()}
+    if "is_superseded" not in mer_cols:
+        conn.execute("ALTER TABLE manual_event_resolutions ADD COLUMN is_superseded INTEGER NOT NULL DEFAULT 0")
+    if "superseded_by" not in mer_cols:
+        conn.execute("ALTER TABLE manual_event_resolutions ADD COLUMN superseded_by INTEGER")
+    if "superseded_at" not in mer_cols:
+        conn.execute("ALTER TABLE manual_event_resolutions ADD COLUMN superseded_at TEXT")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mer_file_pos ON manual_event_resolutions(file_hash, source_sheet, source_row)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mer_payload ON manual_event_resolutions(source_sheet, payload_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mer_active ON manual_event_resolutions(source_sheet, payload_hash) WHERE is_superseded = 0")
+
+    # 6f. Ensure manual_event_resolution_applications exists
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS manual_event_resolution_applications (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_id      INTEGER NOT NULL REFERENCES manual_event_resolutions(id),
+            target_import_id TEXT    NOT NULL,
+            target_source_row_id INTEGER NOT NULL REFERENCES source_rows(id),
+            application_method TEXT  NOT NULL,
+            applied_at       TEXT    NOT NULL,
+            UNIQUE(target_source_row_id),
+            UNIQUE(decision_id, target_import_id)
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mera_decision ON manual_event_resolution_applications(decision_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mera_import ON manual_event_resolution_applications(target_import_id)")
+
+    # 7. Seed default users if the users table is empty
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        import hashlib, uuid as _uuid
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+
+        def _hash(pw: str) -> str:
+            return hashlib.sha256(pw.encode()).hexdigest()
+
+        defaults = [
+            (_uuid.uuid4().hex, "operator",      _hash("operator123"),      "operator",      now),
+            (_uuid.uuid4().hex, "zootechnician", _hash("zootech123"),       "zootechnician", now),
+            (_uuid.uuid4().hex, "veterinarian",  _hash("vet123"),           "veterinarian",  now),
+            (_uuid.uuid4().hex, "manager",        _hash("manager123"),       "manager",       now),
+        ]
+        conn.executemany(
+            "INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)",
+            defaults,
         )

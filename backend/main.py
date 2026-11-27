@@ -1,17 +1,53 @@
-import json
-import tempfile
-from pathlib import Path
+﻿"""
+main.py вЂ” BoviD FastAPI backend (v2).
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+Authentication
+--------------
+Server-side session tokens stored in the DB.  The client passes
+`Authorization: Bearer <token>` or the legacy `X-Token: <token>` header.
+
+The old X-Role header is NO longer accepted as authorization вЂ” it was
+removed to close the security hole where any client could claim any role.
+
+Default demo credentials (seeded in db.py init):
+  operator / operator123
+  zootechnician / zootech123
+  veterinarian  / vet123
+  manager       / manager123
+"""
+
+import hashlib
+import json
+import secrets
+import tempfile
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from db import connect, init_db
-from importer import import_workbook
+from importer import import_workbook, classify_status, compute_payload_hash, normalize_key
+from schemas import validate_event_data
+from state import compute_animal_state
 
-
+# ---------------------------------------------------------------------------
 app = FastAPI(
-    title="BoviD Digital Passport",
-    version="0.1.0",
+    title="BoviD Digital Passport API",
+    version="2.0.0",
+    description="Digital cattle passport backend for BoviD pilot.",
 )
 
 app.add_middleware(
@@ -22,328 +58,1158 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ---------------------------------------------------------------------------
+# Role permission matrix
+# ---------------------------------------------------------------------------
+ROLE_PERMISSIONS: dict[str, set[str]] = {
+    "operator":      {"read", "milk_test"},
+    "zootechnician": {"read", "milk_test", "insemination", "calving",
+                      "movement", "exit", "import", "resolve"},
+    "veterinarian":  {"read", "treatment", "vet_activity"},
+    "manager":       {"read"},
+}
+
+# Which event types require which permission
+EVENT_PERMISSION: dict[str, str] = {
+    "milk_test":    "milk_test",
+    "insemination": "insemination",
+    "calving":      "calving",
+    "movement":     "movement",
+    "exit":         "exit",
+    "treatment":    "treatment",
+    "vet_activity": "vet_activity",
+}
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
 
 @app.on_event("startup")
-def startup():
+def _startup():
     init_db()
 
 
-def current_import_id(db):
-    row = db.execute(
-        "SELECT id FROM imports ORDER BY imported_at DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
+# ---------------------------------------------------------------------------
+# Error handler вЂ” never expose tracebacks or file paths
+# ---------------------------------------------------------------------------
+
+@app.exception_handler(Exception)
+async def _unhandled(request, exc):
+    return JSONResponse(
+        status_code=500,
+        content={"error": "INTERNAL_ERROR", "message": "Р’РЅСѓС‚СЂРµРЅРЅСЏСЏ РѕС€РёР±РєР° СЃРµСЂРІРµСЂР°"},
+    )
+
+
+def _error(status: int, code: str, message: str, details: dict | None = None):
+    raise HTTPException(
+        status_code=status,
+        detail={"error": code, "message": message, **({"details": details} if details else {})},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auth helpers
+# ---------------------------------------------------------------------------
+
+def _hash_pw(pw: str) -> str:
+    return hashlib.sha256(pw.encode()).hexdigest()
+
+
+def _create_token(db, user_id: str) -> str:
+    token = secrets.token_hex(32)
+    expires = datetime.now(timezone.utc).replace(
+        hour=23, minute=59, second=59
+    ).isoformat()
+    db.execute(
+        "INSERT INTO auth_tokens (token, user_id, expires_at) VALUES (?, ?, ?)",
+        (token, user_id, expires),
+    )
+    return token
+
+
+def _get_current_user(
+    authorization: Annotated[str | None, Header()] = None,
+    x_token: Annotated[str | None, Header(alias="X-Token")] = None,
+) -> dict | None:
+    """
+    Validate token from Authorization: Bearer <token> or X-Token header.
+    Returns user dict or None.
+    """
+    raw = None
+    if authorization and authorization.lower().startswith("bearer "):
+        raw = authorization[7:].strip()
+    elif x_token:
+        raw = x_token.strip()
+    if not raw:
         return None
-    return row["id"]
-
-
-@app.post("/api/imports")
-async def upload_import(file: UploadFile = File(...), x_role: str | None = Header(default=None)):
-    if x_role not in (None, "zootechnician", "veterinarian", "operator", "manager"):
-        raise HTTPException(status_code=400, detail="Unsupported X-Role")
-
-    if not file.filename.lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Only .xlsx files are supported")
-
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / file.filename
-        path.write_bytes(await file.read())
-        import_id = import_workbook(path)
-
     with connect() as db:
         row = db.execute(
-            "SELECT * FROM imports WHERE id=?", (import_id,)
+            """SELECT u.id, u.username, u.role
+               FROM auth_tokens t JOIN users u ON t.user_id=u.id
+               WHERE t.token=? AND t.expires_at > ?""",
+            (raw, datetime.now(timezone.utc).isoformat()),
         ).fetchone()
+    if row is None:
+        return None
+    return dict(row)
+
+
+def require_permission(permission: str):
+    """FastAPI dependency: validates token and checks role permission."""
+    def _dep(user: dict | None = Depends(_get_current_user)):
+        if user is None:
+            _error(401, "UNAUTHORIZED", "РўСЂРµР±СѓРµС‚СЃСЏ Р°РІС‚РѕСЂРёР·Р°С†РёСЏ")
+        allowed = ROLE_PERMISSIONS.get(user["role"], set())
+        if permission not in allowed:
+            _error(403, "FORBIDDEN",
+                   f"Р РѕР»СЊ В«{user['role']}В» РЅРµ РёРјРµРµС‚ РїСЂР°РІР° В«{permission}В»")
+        return user
+    return _dep
+
+
+def require_read(user: dict | None = Depends(_get_current_user)):
+    """Allow read for any authenticated user."""
+    if user is None:
+        _error(401, "UNAUTHORIZED", "РўСЂРµР±СѓРµС‚СЃСЏ Р°РІС‚РѕСЂРёР·Р°С†РёСЏ")
+    return user
+
+
+# ---------------------------------------------------------------------------
+# Utility
+# ---------------------------------------------------------------------------
+
+def _paginate(sql: str, params: list, limit: int, offset: int, db):
+    """Execute sql and a COUNT variant, return (items, total)."""
+    rows = db.execute(sql + f" LIMIT {limit} OFFSET {offset}", params).fetchall()
+    total = db.execute(
+        f"SELECT COUNT(*) FROM ({sql}) _c", params
+    ).fetchone()[0]
+    return rows, total
+
+
+def _current_import_id(db) -> str | None:
+    row = db.execute(
+        "SELECT id FROM imports WHERE status='completed' ORDER BY imported_at DESC LIMIT 1"
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def _snapshot_for_import(db, animal_id: str, import_id: str) -> dict | None:
+    row = db.execute(
+        "SELECT * FROM animal_snapshots WHERE animal_id=? AND import_id=?",
+        (animal_id, import_id),
+    ).fetchone()
+    if row is None:
+        # Fall back to most recent snapshot
+        row = db.execute(
+            """SELECT s.* FROM animal_snapshots s
+               JOIN imports i ON s.import_id=i.id
+               WHERE s.animal_id=? AND i.status='completed'
+               ORDER BY i.imported_at DESC LIMIT 1""",
+            (animal_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _audit(db, user: dict | None, action: str, entity: str | None = None,
+           entity_id: str | None = None, details: dict | None = None):
+    db.execute(
+        """INSERT INTO audit_log (user_id, username, action, entity, entity_id,
+           details_json, created_at) VALUES (?,?,?,?,?,?,?)""",
+        (
+            user["id"] if user else None,
+            user["username"] if user else None,
+            action, entity, str(entity_id) if entity_id else None,
+            json.dumps(details or {}, ensure_ascii=False, default=str),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auth endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/api/auth/login")
+def login(payload: dict = Body(...)):
+    username = payload.get("username", "")
+    password = payload.get("password", "")
+    with connect() as db:
+        # Ensure auth_tokens table exists
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS auth_tokens (
+               token       TEXT PRIMARY KEY,
+               user_id     TEXT NOT NULL,
+               expires_at  TEXT NOT NULL,
+               FOREIGN KEY(user_id) REFERENCES users(id)
+            )"""
+        )
+        user = db.execute(
+            "SELECT * FROM users WHERE username=? AND password_hash=?",
+            (username, _hash_pw(password)),
+        ).fetchone()
+        if user is None:
+            _error(401, "INVALID_CREDENTIALS", "РќРµРІРµСЂРЅРѕРµ РёРјСЏ РїРѕР»СЊР·РѕРІР°С‚РµР»СЏ РёР»Рё РїР°СЂРѕР»СЊ")
+        token = _create_token(db, user["id"])
         return {
-            "importId": row["id"],
-            "status": row["status"],
-            "fileName": row["file_name"],
-            "importedAt": row["imported_at"],
-            "counts": json.loads(row["counts_json"]),
-            "missingSheets": json.loads(row["problems_json"]),
+            "token": token,
+            "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
         }
+
+
+@app.post("/api/auth/logout")
+def logout(authorization: str | None = Header(default=None),
+           x_token: str | None = Header(default=None, alias="X-Token")):
+    raw = None
+    if authorization and authorization.lower().startswith("bearer "):
+        raw = authorization[7:].strip()
+    elif x_token:
+        raw = x_token.strip()
+    if raw:
+        with connect() as db:
+            db.execute("DELETE FROM auth_tokens WHERE token=?", (raw,))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: dict = Depends(require_read)):
+    return {"id": user["id"], "username": user["username"], "role": user["role"]}
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    with connect() as db:
+        db.execute("SELECT 1")
+    return {"status": "ok", "version": "2.0.0"}
+
+
+# ---------------------------------------------------------------------------
+# Imports
+# ---------------------------------------------------------------------------
+
+@app.post("/api/imports")
+async def upload_import(
+    file: UploadFile = File(...),
+    allow_partial: bool = Query(False, description="Разрешить частичный импорт при отсутствии обязательных листов"),
+    reprocess: bool = Query(False, description="Принудительно обработать файл заново даже при совпадении хэша"),
+    user: dict = Depends(require_permission("import")),
+):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        _error(400, "INVALID_FILE", "Принимаются только .xlsx файлы")
+
+    content = await file.read()
+    if len(content) == 0:
+        _error(400, "EMPTY_FILE", "Файл пуст")
+    if len(content) > 200 * 1024 * 1024:
+        _error(413, "FILE_TOO_LARGE", "Файл превышает допустимый размер 200 МБ")
+
+    # Write to temp file and import — always cleaned up
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Use a fixed safe name, never the user-supplied filename as a path component
+        safe_path = Path(tmpdir) / "upload.xlsx"
+        safe_path.write_bytes(content)
+        try:
+            import_id = import_workbook(safe_path, allow_partial=allow_partial, reprocess=reprocess)
+        except ValueError as exc:
+            _error(400, "MISSING_SHEETS", str(exc))
+
+        # Store original filename
+        with connect() as db:
+            db.execute(
+                "UPDATE imports SET file_name=? WHERE id=?",
+                (file.filename, import_id),
+            )
+            _audit(db, user, "import", "import", import_id)
+
+    with connect() as db:
+        row = db.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
+        return _format_import(row)
 
 
 @app.get("/api/imports/{import_id}")
-def get_import(import_id: str):
+def get_import(import_id: str, user: dict = Depends(require_read)):
     with connect() as db:
-        row = db.execute(
-            "SELECT * FROM imports WHERE id=?", (import_id,)
-        ).fetchone()
+        row = db.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
         if row is None:
-            raise HTTPException(status_code=404, detail="Import not found")
+            _error(404, "NOT_FOUND", "РРјРїРѕСЂС‚ РЅРµ РЅР°Р№РґРµРЅ")
+        return _format_import(row)
+
+
+@app.get("/api/imports")
+def list_imports(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_read),
+):
+    with connect() as db:
+        rows, total = _paginate(
+            "SELECT * FROM imports ORDER BY imported_at DESC",
+            [], limit, offset, db,
+        )
         return {
-            "importId": row["id"],
-            "status": row["status"],
-            "fileName": row["file_name"],
-            "importedAt": row["imported_at"],
-            "counts": json.loads(row["counts_json"]),
-            "missingSheets": json.loads(row["problems_json"]),
+            "items": [_format_import(r) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         }
 
 
-@app.get("/api/herd/summary")
-def herd_summary():
-    with connect() as db:
-        import_id = current_import_id(db)
-        if import_id is None:
-            return {"importId": None, "animals": {"total": 0, "active": 0,
-                                                 "sold": 0, "unknown": 0},
-                    "groups": [], "attention": {}}
+def _format_import(row) -> dict:
+    return {
+        "importId": row["id"],
+        "status": row["status"],
+        "fileName": row["file_name"],
+        "fileHash": row["file_hash"],
+        "importerVersion": row["importer_ver"],
+        "importedAt": row["imported_at"],
+        "counts": json.loads(row["counts_json"] or "{}"),
+        "missingSheets": json.loads(row["problems_json"] or "{}"),
+    }
 
-        animals = db.execute(
-            "SELECT status,current_group,missing_json FROM animals WHERE import_id=?",
-            (import_id,),
+
+# ---------------------------------------------------------------------------
+# Herd summary
+# ---------------------------------------------------------------------------
+
+@app.get("/api/herd/summary")
+def herd_summary(
+    import_id: str | None = Query(None),
+    as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
+    user: dict = Depends(require_read),
+):
+    with connect() as db:
+        iid = import_id or _current_import_id(db)
+        if iid is None:
+            return _empty_summary()
+
+        snapshots = db.execute(
+            "SELECT animal_id, status, current_group, missing_json FROM animal_snapshots WHERE import_id=?",
+            (iid,),
         ).fetchall()
-        groups = {}
-        sold = 0
-        active = 0
-        unknown = 0
-        missing_counts = {}
-        for animal in animals:
-            group = animal["current_group"] or "Не указана"
+
+        groups: dict[str, int] = {}
+        active = sold = unknown = 0
+        missing_counts: dict[str, int] = {}
+
+        for s in snapshots:
+            state = compute_animal_state(db, s["animal_id"], dict(s), as_of=as_of, import_id=iid)
+            group = state["currentGroup"] or "РќРµ СѓРєР°Р·Р°РЅР°"
             groups[group] = groups.get(group, 0) + 1
-            status = (animal["status"] or "").lower()
-            if "прод" in status or "выб" in status:
-                sold += 1
-            elif "актив" in status:
+            cat = state["statusCategory"]
+            if cat == "active":
                 active += 1
+            elif cat == "exited":
+                sold += 1
             else:
                 unknown += 1
-            for field in json.loads(animal["missing_json"]):
+            for field in json.loads(s["missing_json"] or "[]"):
                 missing_counts[field] = missing_counts.get(field, 0) + 1
 
         problems = db.execute(
-            "SELECT code,count(*) AS count FROM problems "
-            "WHERE import_id=? GROUP BY code",
-            (import_id,),
+            "SELECT code, COUNT(*) AS cnt FROM problems WHERE import_id=? GROUP BY code",
+            (iid,),
         ).fetchall()
-        attention = {problem["code"]: problem["count"] for problem in problems}
+        attention = {p["code"]: p["cnt"] for p in problems}
         attention.update(missing_counts)
 
+        imp = db.execute("SELECT imported_at FROM imports WHERE id=?", (iid,)).fetchone()
         return {
-            "importId": import_id,
+            "importId": iid,
+            "dataAsOf": imp["imported_at"] if imp else None,
+            "asOfDate": as_of or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "animals": {
-                "total": len(animals),
+                "total": len(snapshots),
                 "active": active,
-                "sold": sold,
+                "exited": sold,
                 "unknown": unknown,
             },
             "groups": [
-                {"name": name, "count": count}
-                for name, count in sorted(groups.items(), key=lambda item: item[0])
+                {"name": k, "count": v}
+                for k, v in sorted(groups.items())
             ],
             "attention": attention,
         }
 
 
+def _empty_summary():
+    return {
+        "importId": None,
+        "dataAsOf": None,
+        "animals": {"total": 0, "active": 0, "exited": 0, "unknown": 0},
+        "groups": [],
+        "attention": {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Animals list
+# ---------------------------------------------------------------------------
+
 @app.get("/api/animals")
-def list_animals(search: str | None = None, problem: str | None = None,
-                 limit: int = 100):
+def list_animals(
+    search: str | None = Query(None),
+    status: str | None = Query(None),
+    group: str | None = Query(None),
+    problem: str | None = Query(None),
+    import_id: str | None = Query(None),
+    as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_read),
+):
     with connect() as db:
-        import_id = current_import_id(db)
-        if import_id is None:
-            return {"items": [], "total": 0}
+        iid = import_id or _current_import_id(db)
+        if iid is None:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
 
-        sql = "SELECT * FROM animals WHERE import_id=?"
-        params = [import_id]
+        sql = """
+            SELECT s.*, a.id AS animal_id
+            FROM animal_snapshots s
+            JOIN animals a ON a.id = s.animal_id
+            WHERE s.import_id=?
+        """
+        params: list = [iid]
+
         if search:
-            sql += (" AND (inventory_number LIKE ? OR inj LIKE ? "
-                     "OR name LIKE ?)")
-            pattern = f"%{search}%"
-            params.extend([pattern, pattern, pattern])
+            pat = f"%{search}%"
+            sql += " AND (s.inventory_number LIKE ? OR s.inj LIKE ? OR s.name LIKE ? OR a.id IN (SELECT animal_id FROM animal_identifiers WHERE value LIKE ?))"
+            params.extend([pat, pat, pat, pat])
+        if status:
+            sql += " AND s.status LIKE ?"
+            params.append(f"%{status}%")
+        if group:
+            sql += " AND s.current_group LIKE ?"
+            params.append(f"%{group}%")
         if problem:
-            sql += " AND id IN (SELECT animal_id FROM problems WHERE code=? AND import_id=?)"
-            params.extend([problem, import_id])
-        sql += " ORDER BY inventory_number LIMIT ?"
-        params.append(max(1, min(limit, 500)))
-        rows = db.execute(sql, params).fetchall()
-        items = []
-        for row in rows:
-            items.append({
-                "id": row["id"],
-                "inventoryNumber": row["inventory_number"],
-                "inj": row["inj"],
-                "name": row["name"],
-                "status": row["status"],
-                "currentGroup": row["current_group"],
-                "missing": json.loads(row["missing_json"]),
-            })
-        count = len(items)
-        return {"items": items, "total": count}
+            sql += (" AND a.id IN "
+                    "(SELECT animal_id FROM problems WHERE import_id=? AND code=?)")
+            params.extend([iid, problem])
 
+        sql += " ORDER BY s.inventory_number, s.id"
+        rows, total = _paginate(sql, params, limit, offset, db)
+
+        items = [_format_animal_summary(r, db, as_of=as_of, import_id=iid) for r in rows]
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+def _format_animal_summary(row, db=None, as_of=None, import_id=None) -> dict:
+    if db is not None:
+        state = compute_animal_state(db, row["animal_id"], dict(row), as_of=as_of, import_id=import_id)
+        status = state["status"]
+        status_category = state["statusCategory"]
+        current_group = state["currentGroup"]
+    else:
+        status = row["status"]
+        status_category = classify_status(row["status"])
+        current_group = row["current_group"]
+
+    return {
+        "id": row["animal_id"],
+        "inventoryNumber": row["inventory_number"],
+        "inj": row["inj"],
+        "name": row["name"],
+        "sex": row["sex"],
+        "status": status,
+        "statusCategory": status_category,
+        "currentGroup": current_group,
+        "missing": json.loads(row["missing_json"] or "[]"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Animal detail / passport
+# ---------------------------------------------------------------------------
 
 @app.get("/api/animals/{animal_id}")
-def animal_detail(animal_id: str):
+def animal_detail(
+    animal_id: str,
+    import_id: str | None = Query(None),
+    as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
+    user: dict = Depends(require_read),
+):
     with connect() as db:
-        row = db.execute("SELECT * FROM animals WHERE id=?", (animal_id,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Animal not found")
+        animal = db.execute("SELECT * FROM animals WHERE id=?", (animal_id,)).fetchone()
+        if animal is None:
+            _error(404, "NOT_FOUND", "Р–РёРІРѕС‚РЅРѕРµ РЅРµ РЅР°Р№РґРµРЅРѕ")
 
-        event_rows = db.execute(
-            "SELECT * FROM events WHERE animal_id=? "
-            "ORDER BY event_date IS NULL, event_date",
+        iid = import_id or _current_import_id(db)
+        snapshot = _snapshot_for_import(db, animal_id, iid) if iid else None
+
+        if iid:
+            events = db.execute(
+                """SELECT e.* FROM events e
+                   WHERE e.animal_id=? AND (e.import_id=? OR e.source='manual')
+                   ORDER BY e.event_date IS NULL, e.event_date, e.id""",
+                (animal_id, iid),
+            ).fetchall()
+            problems = db.execute(
+                """SELECT * FROM problems
+                   WHERE animal_id=? AND (import_id=? OR import_id IS NULL)
+                   ORDER BY severity DESC""",
+                (animal_id, iid),
+            ).fetchall()
+        else:
+            events = db.execute(
+                """SELECT e.* FROM events e
+                   WHERE e.animal_id=?
+                   ORDER BY e.event_date IS NULL, e.event_date, e.id""",
+                (animal_id,),
+            ).fetchall()
+            problems = db.execute(
+                "SELECT * FROM problems WHERE animal_id=? ORDER BY severity DESC",
+                (animal_id,),
+            ).fetchall()
+
+        identifiers = db.execute(
+            "SELECT id_type, value, import_id FROM animal_identifiers WHERE animal_id=?",
             (animal_id,),
         ).fetchall()
-        events = []
-        for event in event_rows:
-            events.append({
-                "id": event["id"],
-                "type": event["type"],
-                "date": event["event_date"],
-                "rawDate": event["raw_date"],
-                "data": json.loads(event["data_json"]),
-                "source": {
-                    "sheet": event["source_sheet"],
-                    "row": event["source_row"],
-                    "kind": event["source"],
-                },
-                "resolutionStatus": event["resolution_status"],
-            })
 
-        problems = db.execute(
-            "SELECT * FROM problems WHERE animal_id=?",
-            (animal_id,),
-        ).fetchall()
+        computed_state = compute_animal_state(db, animal_id, snapshot, as_of=as_of, import_id=iid)
+
         return {
-            "id": row["id"],
-            "identity": {
-                "inj": row["inj"],
-                "inventoryNumber": row["inventory_number"],
-                "name": row["name"],
-                "sex": row["sex"],
-                "breed": row["breed"],
-                "birthDate": row["birth_date"],
-                "mother": row["mother"],
-                "father": row["father"],
-                "origin": row["origin"],
-                "status": row["status"],
-                "currentGroup": row["current_group"],
-            },
-            "completeness": {
-                "status": "complete" if not json.loads(row["missing_json"]) else "incomplete",
-                "missing": json.loads(row["missing_json"]),
-            },
-            "events": events,
-            "problems": [
-                {
-                    "id": problem["id"],
-                    "code": problem["code"],
-                    "severity": problem["severity"],
-                    "title": problem["title"],
-                    "message": problem["message"],
-                    "source": {
-                        "sheet": problem["source_sheet"],
-                        "row": problem["source_row"],
-                    },
-                }
-                for problem in problems
+            "id": animal_id,
+            "createdAt": animal["created_at"],
+            "updatedAt": animal["updated_at"],
+            "identity": _format_snapshot(snapshot),
+            "computedState": computed_state,
+            "identifiers": [
+                {"type": r["id_type"], "value": r["value"]} for r in identifiers
             ],
+            "completeness": {
+                "status": "complete"
+                if snapshot and not json.loads(snapshot["missing_json"] or "[]")
+                else "incomplete",
+                "missing": json.loads(snapshot["missing_json"] or "[]") if snapshot else [],
+            },
+            "events": [_format_event(e, db) for e in events],
+            "problems": [_format_problem(p) for p in problems],
         }
 
 
-@app.get("/api/problems")
-def list_problems(code: str | None = None, limit: int = 200):
+def _format_snapshot(s: dict | None) -> dict:
+    if s is None:
+        return {}
+    keys = s.keys() if hasattr(s, "keys") else []
+    conflicts_val = json.loads(s["conflicts_json"] or "{}") if "conflicts_json" in keys and s["conflicts_json"] else {}
+    return {
+        "inventoryNumber": s["inventory_number"],
+        "inj": s["inj"],
+        "name": s["name"],
+        "sex": s["sex"],
+        "breed": s["breed"],
+        "birthDate": s["birth_date"],
+        "mother": s["mother"],
+        "father": s["father"],
+        "origin": s["origin"],
+        "status": s["status"],
+        "statusCategory": classify_status(s["status"]),
+        "currentGroup": s["current_group"],
+        "conflicts": conflicts_val,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Animal events
+# ---------------------------------------------------------------------------
+
+@app.get("/api/animals/{animal_id}/events")
+def animal_events(
+    animal_id: str,
+    import_id: str | None = Query(None),
+    event_type: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_read),
+):
     with connect() as db:
-        import_id = current_import_id(db)
-        if import_id is None:
-            return {"items": [], "total": 0}
+        if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
+            _error(404, "NOT_FOUND", "Животное не найдено")
+
+        iid = import_id or _current_import_id(db)
+        if iid:
+            sql = "SELECT * FROM events WHERE animal_id=? AND (import_id=? OR source='manual')"
+            params: list = [animal_id, iid]
+        else:
+            sql = "SELECT * FROM events WHERE animal_id=?"
+            params = [animal_id]
+
+        if event_type:
+            sql += " AND type=?"
+            params.append(event_type)
+        sql += " ORDER BY event_date IS NULL, event_date, id"
+        rows, total = _paginate(sql, params, limit, offset, db)
+        return {
+            "items": [_format_event(r, db) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+
+def _format_event(e, db=None) -> dict:
+    result = {
+        "id": e["id"],
+        "type": e["type"],
+        "date": e["event_date"],
+        "rawDate": e["raw_date"],
+        "data": json.loads(e["data_json"] or "{}"),
+        "source": {
+            "sheet": e["source_sheet"],
+            "row": e["source_row"],
+            "sourceRowId": e["source_row_id"],
+            "kind": e["source"],
+        },
+        "resolutionStatus": e["resolution_status"],
+        "resolutionMethod": e["resolution_method"],
+        "createdBy": e["created_by"],
+        "createdAt": e["created_at"],
+        "resolvedBy": e["resolved_by"] if "resolved_by" in e.keys() else None,
+        "resolvedAt": e["resolved_at"] if "resolved_at" in e.keys() else None,
+    }
+    # Enrich with resolutionOrigin if available
+    if db is not None and e["source_row_id"] is not None:
+        app_row = db.execute(
+            """SELECT mera.decision_id, mera.application_method, mera.applied_at,
+                      mer.resolved_by, mer.resolved_at, mer.resolution_note
+               FROM manual_event_resolution_applications mera
+               JOIN manual_event_resolutions mer ON mera.decision_id = mer.id
+               WHERE mera.target_source_row_id = ?""",
+            (e["source_row_id"],),
+        ).fetchone()
+        if app_row:
+            result["resolutionOrigin"] = {
+                "decisionId": app_row["decision_id"],
+                "applicationMethod": app_row["application_method"],
+                "appliedAt": app_row["applied_at"],
+                "resolvedBy": app_row["resolved_by"],
+                "resolvedAt": app_row["resolved_at"],
+                "resolutionNote": app_row["resolution_note"],
+            }
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Manual event creation
+# ---------------------------------------------------------------------------
+
+@app.post("/api/events")
+def create_event(
+    payload: dict = Body(...),
+    user: dict = Depends(_get_current_user),
+):
+    if user is None:
+        _error(401, "UNAUTHORIZED", "РўСЂРµР±СѓРµС‚СЃСЏ Р°РІС‚РѕСЂРёР·Р°С†РёСЏ")
+
+    event_type = payload.get("type")
+    if not event_type:
+        _error(400, "MISSING_FIELD", "РџРѕР»Рµ 'type' РѕР±СЏР·Р°С‚РµР»СЊРЅРѕ")
+
+    # Permission check
+    perm = EVENT_PERMISSION.get(event_type)
+    if perm is None:
+        _error(400, "UNSUPPORTED_TYPE", f"РўРёРї СЃРѕР±С‹С‚РёСЏ В«{event_type}В» РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ")
+    allowed = ROLE_PERMISSIONS.get(user["role"], set())
+    if perm not in allowed:
+        _error(403, "FORBIDDEN",
+               f"Р РѕР»СЊ В«{user['role']}В» РЅРµ РјРѕР¶РµС‚ РІРЅРѕСЃРёС‚СЊ СЃРѕР±С‹С‚РёСЏ С‚РёРїР° В«{event_type}В»")
+
+    # Date validation
+    raw_date = payload.get("date")
+    if raw_date is not None:
+        date_iso, _, date_status = _validate_manual_date(raw_date)
+        if date_status == "invalid":
+            _error(422, "INVALID_DATE",
+                   f"Р”Р°С‚Р° В«{raw_date}В» РЅРµ СЂР°СЃРїРѕР·РЅР°РЅР°. РСЃРїРѕР»СЊР·СѓР№С‚Рµ YYYY-MM-DD")
+    else:
+        date_iso = None
+
+    with connect() as db:
+        iid = _current_import_id(db)
+        if iid is None:
+            _error(409, "NO_DATA", "РЎРЅР°С‡Р°Р»Р° РІС‹РїРѕР»РЅРёС‚Рµ РёРјРїРѕСЂС‚ РґР°РЅРЅС‹С…")
+
+        # Resolve animal
+        animal_id = payload.get("animalId")
+        if animal_id is None:
+            # Try by inventory number
+            inv = payload.get("inventoryNumber")
+            inj = payload.get("inj")
+            if inv or inj:
+                from importer import normalize_key, resolve_animal
+                animal_id, res, _ = resolve_animal(
+                    db, iid, text_or_none(inv or inj),
+                    inventory_hint=normalize_key(inv),
+                    inj_hint=normalize_key(inj),
+                )
+                if animal_id is None:
+                    _error(404, "ANIMAL_NOT_FOUND",
+                           "Р–РёРІРѕС‚РЅРѕРµ РЅРµ РЅР°Р№РґРµРЅРѕ РїРѕ СѓРєР°Р·Р°РЅРЅС‹Рј РёРґРµРЅС‚РёС„РёРєР°С‚РѕСЂР°Рј")
+
+        if animal_id is None:
+            _error(400, "MISSING_FIELD",
+                   "РЈРєР°Р¶РёС‚Рµ animalId, inventoryNumber РёР»Рё inj")
+
+        if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
+            _error(404, "ANIMAL_NOT_FOUND", "Р–РёРІРѕС‚РЅРѕРµ РЅРµ РЅР°Р№РґРµРЅРѕ")
+
+        data = {k: v for k, v in payload.items()
+                if k not in ("type", "animalId", "inventoryNumber", "inj", "date")}
+        try:
+            validated_data = validate_event_data(event_type, data)
+        except Exception as exc:
+            _error(422, "INVALID_EVENT_DATA", str(exc))
+
+        now = datetime.now(timezone.utc).isoformat()
+
+        cur = db.execute(
+            """INSERT INTO events
+               (import_id, animal_id, type, event_date, raw_date, data_json,
+                source_sheet, source_row, source, resolution_status, resolution_method,
+                created_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'manual', 0, 'manual', 'resolved', 'manual', ?, ?)""",
+            (
+                iid, animal_id, event_type, date_iso, raw_date,
+                json.dumps(validated_data, ensure_ascii=False),
+                user["username"], now,
+            ),
+        )
+        _audit(db, user, f"create_event_{event_type}", "event", cur.lastrowid,
+               {"animalId": animal_id})
+
+        return {
+            "id": cur.lastrowid,
+            "animalId": animal_id,
+            "type": event_type,
+            "date": date_iso,
+            "source": {"sheet": "manual", "row": 0, "kind": "manual"},
+            "createdBy": user["username"],
+            "createdAt": now,
+        }
+
+
+def _validate_manual_date(raw: str):
+    from importer import normalize_date
+    return normalize_date(raw)
+
+
+def text_or_none(v) -> str | None:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+# ---------------------------------------------------------------------------
+# Problems
+# ---------------------------------------------------------------------------
+
+@app.get("/api/problems")
+def list_problems(
+    code: str | None = Query(None),
+    severity: str | None = Query(None),
+    import_id: str | None = Query(None),
+    animal_id: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_read),
+):
+    with connect() as db:
+        iid = import_id or _current_import_id(db)
+        if iid is None:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
 
         sql = "SELECT * FROM problems WHERE import_id=?"
-        params = [import_id]
+        params: list = [iid]
         if code:
             sql += " AND code=?"
             params.append(code)
-        sql += " ORDER BY severity DESC LIMIT ?"
-        params.append(max(1, min(limit, 500)))
-        rows = db.execute(sql, params).fetchall()
-        items = [
-            {
-                "id": row["id"],
-                "animalId": row["animal_id"],
-                "code": row["code"],
-                "severity": row["severity"],
-                "title": row["title"],
-                "message": row["message"],
-                "source": {"sheet": row["source_sheet"], "row": row["source_row"]},
-                "details": json.loads(row["details_json"]),
-            }
-            for row in rows
-        ]
-        return {"items": items, "total": len(items)}
+        if severity:
+            sql += " AND severity=?"
+            params.append(severity)
+        if animal_id:
+            sql += " AND animal_id=?"
+            params.append(animal_id)
+        sql += " ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, id"
+
+        rows, total = _paginate(sql, params, limit, offset, db)
+        return {
+            "items": [_format_problem(r) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
 
-@app.post("/api/events")
-def create_event(payload: dict, x_role: str | None = Header(default=None)):
-    if x_role not in (None, "operator", "zootechnician", "veterinarian", "manager"):
-        raise HTTPException(status_code=400, detail="Unsupported X-Role")
+@app.post("/api/events/{event_id}/rebind")
+def rebind_event(
+    event_id: int,
+    payload: dict = Body(...),
+    user: dict = Depends(require_permission("resolve")),
+):
+    target_animal_id = payload.get("animalId")
+    if not target_animal_id:
+        _error(400, "MISSING_FIELD", "Укажите animalId для привязки события")
 
-    allowed_types = {
-        "insemination",
-        "calving",
-        "treatment",
-        "vet_activity",
-        "movement",
-        "exit",
-        "milk_test",
-    }
-    event_type = payload.get("type")
-    if event_type not in allowed_types:
-        raise HTTPException(status_code=400, detail="Unsupported event type")
+    note = payload.get("note", "")
+    now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
-        import_id = current_import_id(db)
-        if import_id is None:
-            raise HTTPException(status_code=409, detail="Import data before creating events")
+        if db.execute("SELECT 1 FROM animals WHERE id=?", (target_animal_id,)).fetchone() is None:
+            _error(404, "ANIMAL_NOT_FOUND", "Целевое животное не найдено")
 
-        animal_id = payload.get("animalId")
-        inventory_number = payload.get("inventoryNumber")
-        if animal_id is None and inventory_number:
-            normalized_inventory = str(inventory_number).strip()
-            if normalized_inventory.endswith(".0"):
-                normalized_inventory = normalized_inventory[:-2]
-            row = db.execute(
-                "SELECT id FROM animals WHERE import_id=? AND inventory_number=?",
-                (import_id, normalized_inventory),
-            ).fetchone()
-            if row:
-                animal_id = row["id"]
+        ev = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        if ev is None:
+            _error(404, "EVENT_NOT_FOUND", "Событие не найдено")
 
-        if animal_id is None:
-            raise HTTPException(status_code=404, detail="Animal not found")
+        old_animal_id = ev["animal_id"]
+        # Preserve original created_by; record resolver in resolved_by and resolved_at
+        db.execute(
+            """UPDATE events
+               SET animal_id=?, resolution_status='resolved', resolution_method='manual',
+                   resolved_by=?, resolved_at=?
+               WHERE id=?""",
+            (target_animal_id, user["username"], now, event_id),
+        )
 
-        animal = db.execute(
-            "SELECT id FROM animals WHERE id=? AND import_id=?",
-            (animal_id, import_id),
+        # Mark ONLY identification-related problems as resolved (do NOT resolve INVALID_DATE or other row issues)
+        db.execute(
+            """UPDATE problems
+               SET resolved_at=?, resolved_by=?, resolution_note=?, animal_id=?
+               WHERE import_id=? AND source_sheet=? AND source_row=?
+                 AND resolved_at IS NULL
+                 AND code IN ('UNRESOLVED_REFERENCE', 'AMBIGUOUS_REFERENCE', 'AMBIGUOUS_NAME', 'IDENTITY_CONFLICT', 'INJ_INVENTORY_MISMATCH', 'SHARED_INVENTORY_NUMBER')""",
+            (now, user["username"], f"Привязано вручную к {target_animal_id}: {note}",
+             target_animal_id, ev["import_id"], ev["source_sheet"], ev["source_row"]),
+        )
+
+        # Persist into manual_event_resolutions for reprocess and modified workbook survival
+        imp = db.execute("SELECT file_hash FROM imports WHERE id=?", (ev["import_id"],)).fetchone()
+        file_hash = imp["file_hash"] if imp else None
+
+        sr = db.execute(
+            "SELECT values_json FROM source_rows WHERE import_id=? AND sheet_name=? AND source_row=?",
+            (ev["import_id"], ev["source_sheet"], ev["source_row"]),
         ).fetchone()
-        if animal is None:
-            raise HTTPException(status_code=404, detail="Animal not found")
+        row_vals = json.loads(sr["values_json"]) if sr and sr["values_json"] else json.loads(ev["data_json"] or "{}")
+        payload_h = compute_payload_hash(row_vals)
+        raw_ref = str(row_vals.get("Инв. №") or row_vals.get("ИНЖ") or row_vals.get("Животное") or row_vals.get("Animal ID") or "")
 
-        data = dict(payload)
-        data.pop("animalId", None)
-        data.pop("inventoryNumber", None)
-        data.pop("type", None)
+        # Find existing active decision to supersede
+        old_decision = db.execute(
+            """SELECT id FROM manual_event_resolutions
+               WHERE file_hash=? AND source_sheet=? AND source_row=? AND is_superseded=0
+               ORDER BY id DESC LIMIT 1""",
+            (file_hash, ev["source_sheet"], ev["source_row"]),
+        ).fetchone()
 
-        cursor = db.execute(
-            """INSERT INTO events
-               (import_id,animal_id,type,event_date,raw_date,data_json,
-                source_sheet,source_row,source,resolution_status)
-               VALUES (?, ?, ?, ?, ?, ?, 'manual', 0, 'manual', 'resolved')""",
+        cur_dec = db.execute(
+            """INSERT INTO manual_event_resolutions
+               (file_hash, source_sheet, source_row, event_type, raw_date, raw_animal_ref,
+                payload_hash, target_animal_id, resolved_by, resolved_at, resolution_note, created_by,
+                is_superseded, superseded_by, superseded_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)""",
             (
-                import_id,
-                animal_id,
-                event_type,
-                payload.get("date"),
-                payload.get("date"),
-                json.dumps(data, ensure_ascii=False),
+                file_hash, ev["source_sheet"], ev["source_row"], ev["type"], ev["raw_date"],
+                raw_ref, payload_h, target_animal_id, user["username"], now, note, ev["created_by"],
             ),
         )
+        new_decision_id = cur_dec.lastrowid
+
+        if old_decision:
+            db.execute(
+                """UPDATE manual_event_resolutions
+                   SET is_superseded=1, superseded_by=?, superseded_at=?
+                   WHERE id=?""",
+                (new_decision_id, now, old_decision["id"]),
+            )
+
+        # Update application record for this direct manual rebind
+        if ev["source_row_id"]:
+            try:
+                db.execute(
+                    "DELETE FROM manual_event_resolution_applications WHERE target_source_row_id=?",
+                    (ev["source_row_id"],),
+                )
+                db.execute(
+                    """INSERT INTO manual_event_resolution_applications
+                       (decision_id, target_import_id, target_source_row_id, application_method, applied_at)
+                       VALUES (?, ?, ?, 'direct_manual', ?)""",
+                    (new_decision_id, ev["import_id"], ev["source_row_id"], now),
+                )
+            except Exception:
+                pass
+
+        _audit(
+            db, user, "rebind_event", "event", str(event_id),
+            {"oldAnimalId": old_animal_id, "newAnimalId": target_animal_id, "note": note},
+        )
+
         return {
-            "id": cursor.lastrowid,
-            "animalId": animal_id,
-            "type": event_type,
-            "date": payload.get("date"),
-            "source": {"sheet": "manual", "row": 0, "kind": "manual"},
+            "eventId": event_id,
+            "animalId": target_animal_id,
             "resolutionStatus": "resolved",
+            "resolutionMethod": "manual",
+            "createdBy": ev["created_by"],
+            "resolvedBy": user["username"],
+            "resolvedAt": now,
         }
+
+
+@app.post("/api/problems/{problem_id}/resolution")
+def resolve_problem(
+    problem_id: str,
+    payload: dict = Body(...),
+    user: dict = Depends(require_permission("resolve")),
+):
+    note = payload.get("note", "")
+    target_animal_id = payload.get("animalId")
+    now = datetime.now(timezone.utc).isoformat()
+
+    with connect() as db:
+        prob = db.execute("SELECT * FROM problems WHERE id=?", (problem_id,)).fetchone()
+        if prob is None:
+            _error(404, "NOT_FOUND", "Проблема не найдена")
+
+        rebound_event_id = None
+        if target_animal_id:
+            if db.execute("SELECT 1 FROM animals WHERE id=?", (target_animal_id,)).fetchone() is None:
+                _error(404, "ANIMAL_NOT_FOUND", "Целевое животное не найдено")
+
+            # If this problem refers to a source row of an event, rebind that event
+            ev = db.execute(
+                """SELECT id, type, raw_date, created_by, data_json, import_id, source_sheet, source_row
+                   FROM events
+                   WHERE import_id=? AND source_sheet=? AND source_row=?
+                   LIMIT 1""",
+                (prob["import_id"], prob["source_sheet"], prob["source_row"]),
+            ).fetchone()
+            if ev:
+                rebound_event_id = ev["id"]
+                db.execute(
+                    """UPDATE events
+                       SET animal_id=?, resolution_status='resolved', resolution_method='manual',
+                           resolved_by=?, resolved_at=?
+                       WHERE id=?""",
+                    (target_animal_id, user["username"], now, rebound_event_id),
+                )
+                imp = db.execute("SELECT file_hash FROM imports WHERE id=?", (ev["import_id"],)).fetchone()
+                file_hash = imp["file_hash"] if imp else None
+                sr = db.execute(
+                    "SELECT values_json FROM source_rows WHERE import_id=? AND sheet_name=? AND source_row=?",
+                    (ev["import_id"], ev["source_sheet"], ev["source_row"]),
+                ).fetchone()
+                row_vals = json.loads(sr["values_json"]) if sr and sr["values_json"] else json.loads(ev["data_json"] or "{}")
+                payload_h = compute_payload_hash(row_vals)
+                raw_ref = str(row_vals.get("Инв. №") or row_vals.get("ИНЖ") or row_vals.get("Животное") or row_vals.get("Animal ID") or "")
+
+                old_decision = db.execute(
+                    """SELECT id FROM manual_event_resolutions
+                       WHERE file_hash=? AND source_sheet=? AND source_row=? AND is_superseded=0
+                       ORDER BY id DESC LIMIT 1""",
+                    (file_hash, ev["source_sheet"], ev["source_row"]),
+                ).fetchone()
+
+                cur_dec = db.execute(
+                    """INSERT INTO manual_event_resolutions
+                       (file_hash, source_sheet, source_row, event_type, raw_date, raw_animal_ref,
+                        payload_hash, target_animal_id, resolved_by, resolved_at, resolution_note, created_by,
+                        is_superseded, superseded_by, superseded_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)""",
+                    (
+                        file_hash, ev["source_sheet"], ev["source_row"], ev["type"], ev["raw_date"],
+                        raw_ref, payload_h, target_animal_id, user["username"], now, note, ev["created_by"],
+                    ),
+                )
+                new_decision_id = cur_dec.lastrowid
+
+                if old_decision:
+                    db.execute(
+                        """UPDATE manual_event_resolutions
+                           SET is_superseded=1, superseded_by=?, superseded_at=?
+                           WHERE id=?""",
+                        (new_decision_id, now, old_decision["id"]),
+                    )
+
+                if ev["source_row_id"]:
+                    try:
+                        db.execute(
+                            "DELETE FROM manual_event_resolution_applications WHERE target_source_row_id=?",
+                            (ev["source_row_id"],),
+                        )
+                        db.execute(
+                            """INSERT INTO manual_event_resolution_applications
+                               (decision_id, target_import_id, target_source_row_id, application_method, applied_at)
+                               VALUES (?, ?, ?, 'direct_manual', ?)""",
+                            (new_decision_id, ev["import_id"], ev["source_row_id"], now),
+                        )
+                    except Exception:
+                        pass
+
+        final_animal_id = target_animal_id or prob["animal_id"]
+        db.execute(
+            """UPDATE problems
+               SET resolved_at=?, resolved_by=?, resolution_note=?, animal_id=?
+               WHERE id=?""",
+            (now, user["username"], note, final_animal_id, problem_id),
+        )
+        _audit(db, user, "resolve_problem", "problem", problem_id,
+               {"note": note, "animalId": final_animal_id, "reboundEventId": rebound_event_id})
+
+        return {
+            "problemId": problem_id,
+            "resolvedAt": now,
+            "resolvedBy": user["username"],
+            "animalId": final_animal_id,
+            "reboundEventId": rebound_event_id,
+        }
+
+
+@app.post("/api/animals/{animal_id}/assign-inj")
+def assign_inj(
+    animal_id: str,
+    payload: dict = Body(...),
+    user: dict = Depends(require_permission("resolve")),
+):
+    new_inj = payload.get("inj")
+    if not new_inj or not str(new_inj).strip():
+        _error(400, "MISSING_FIELD", "Укажите ИНЖ для назначения")
+    new_inj_key = normalize_key(new_inj)
+    note = payload.get("note", "")
+    now = datetime.now(timezone.utc).isoformat()
+
+    with connect() as db:
+        if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
+            _error(404, "ANIMAL_NOT_FOUND", "Животное не найдено")
+
+        # Conflict check: ensure this INJ does not belong to another animal
+        existing = db.execute(
+            "SELECT animal_id FROM animal_identifiers WHERE id_type='inj' AND value=?",
+            (new_inj_key,),
+        ).fetchall()
+        other_animals = [r["animal_id"] for r in existing if r["animal_id"] != animal_id]
+        if other_animals:
+            _error(409, "IDENTITY_CONFLICT", f"ИНЖ «{new_inj_key}» уже зарегистрирован за другим животным")
+
+        # Get active or associated import_id
+        snap = db.execute(
+            "SELECT import_id FROM animal_snapshots WHERE animal_id=? ORDER BY id DESC LIMIT 1",
+            (animal_id,),
+        ).fetchone()
+        iid = snap["import_id"] if snap and snap["import_id"] else (_current_import_id(db) or "manual")
+
+        # Register identifier
+        db.execute(
+            """INSERT OR REPLACE INTO animal_identifiers
+               (animal_id, import_id, id_type, value, source_sheet, source_row)
+               VALUES (?, ?, 'inj', ?, 'manual', NULL)""",
+            (animal_id, iid, new_inj_key),
+        )
+
+        # Update animal snapshots
+        db.execute(
+            "UPDATE animal_snapshots SET inj=? WHERE animal_id=?",
+            (new_inj_key, animal_id),
+        )
+
+        # Resolve missing INJ problems
+        db.execute(
+            """UPDATE problems
+               SET resolved_at=?, resolved_by=?, resolution_note=?
+               WHERE animal_id=? AND code='INJ' AND resolved_at IS NULL""",
+            (now, user["username"], f"Назначен ИНЖ {new_inj_key}: {note}".strip(), animal_id),
+        )
+
+        _audit(
+            db, user, "assign_inj", "animal", animal_id,
+            {"inj": new_inj_key, "note": note},
+        )
+
+        return {
+            "animalId": animal_id,
+            "inj": new_inj_key,
+            "assignedBy": user["username"],
+            "assignedAt": now,
+        }
+
+
+def _format_problem(p) -> dict:
+    return {
+        "id": p["id"],
+        "animalId": p["animal_id"],
+        "code": p["code"],
+        "severity": p["severity"],
+        "title": p["title"],
+        "message": p["message"],
+        "source": {
+            "sheet": p["source_sheet"],
+            "row": p["source_row"],
+            "sourceRowId": p["source_row_id"],
+        },
+        "details": json.loads(p["details_json"] or "{}"),
+        "resolvedAt": p["resolved_at"],
+        "resolvedBy": p["resolved_by"],
+        "resolutionNote": p["resolution_note"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Source rows
+# ---------------------------------------------------------------------------
+
+@app.get("/api/source-rows/{row_id}")
+def get_source_row(row_id: int, user: dict = Depends(require_read)):
+    with connect() as db:
+        row = db.execute("SELECT * FROM source_rows WHERE id=?", (row_id,)).fetchone()
+        if row is None:
+            _error(404, "NOT_FOUND", "РСЃС…РѕРґРЅР°СЏ СЃС‚СЂРѕРєР° РЅРµ РЅР°Р№РґРµРЅР°")
+        return {
+            "id": row["id"],
+            "importId": row["import_id"],
+            "sheet": row["sheet_name"],
+            "physicalRow": row["source_row"],
+            "values": json.loads(row["values_json"] or "{}"),
+        }
+
+
+@app.get("/api/source-rows")
+def list_source_rows(
+    import_id: str | None = Query(None),
+    sheet: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_read),
+):
+    with connect() as db:
+        iid = import_id or _current_import_id(db)
+        if iid is None:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
+
+        sql = "SELECT * FROM source_rows WHERE import_id=?"
+        params: list = [iid]
+        if sheet:
+            sql += " AND sheet_name=?"
+            params.append(sheet)
+        sql += " ORDER BY sheet_name, source_row"
+        rows, total = _paginate(sql, params, limit, offset, db)
+        return {
+            "items": [
+                {
+                    "id": r["id"],
+                    "sheet": r["sheet_name"],
+                    "physicalRow": r["source_row"],
+                    "values": json.loads(r["values_json"] or "{}"),
+                }
+                for r in rows
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
 
