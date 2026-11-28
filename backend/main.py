@@ -19,6 +19,7 @@ Default demo credentials (seeded in db.py init):
 import hashlib
 import json
 import secrets
+import sqlite3
 import tempfile
 import traceback
 from datetime import datetime, timezone
@@ -42,6 +43,7 @@ from fastapi.responses import JSONResponse
 
 from db import connect, init_db
 from farm_time import cutoff_date
+from idempotency import operation_identity
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
@@ -62,6 +64,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Idempotency-Replayed"],
 )
 
 
@@ -773,6 +776,7 @@ def _format_event(e, db=None) -> dict:
 @app.post("/api/events")
 def create_event(
     payload: dict = Body(...),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     user: dict = Depends(_get_current_user),
 ):
     if user is None:
@@ -791,17 +795,39 @@ def create_event(
         _error(403, "FORBIDDEN",
                f"Р РѕР»СЊ В«{user['role']}В» РЅРµ РјРѕР¶РµС‚ РІРЅРѕСЃРёС‚СЊ СЃРѕР±С‹С‚РёСЏ С‚РёРїР° В«{event_type}В»")
 
-    # Date validation
-    raw_date = payload.get("date")
-    if raw_date is not None:
-        date_iso, _, date_status = _validate_manual_date(raw_date)
-        if date_status == "invalid":
-            _error(422, "INVALID_DATE",
-                   f"Р”Р°С‚Р° В«{raw_date}В» РЅРµ СЂР°СЃРїРѕР·РЅР°РЅР°. РСЃРїРѕР»СЊР·СѓР№С‚Рµ YYYY-MM-DD")
-    else:
-        date_iso = None
+    try:
+        operation_key, payload_hash = operation_identity(idempotency_key, payload)
+    except ValueError as exc:
+        _error(422, "INVALID_IDEMPOTENCY_REQUEST", str(exc))
 
     with connect() as db:
+        if operation_key:
+            # Serialize writers before looking up the key: a racing request sees
+            # the winner's committed response instead of creating another event.
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
+                    raise
+                raise HTTPException(status_code=503, detail={"error":"DATABASE_BUSY", "message":"База занята. Повторите запрос с тем же ключом операции."}, headers={"Retry-After":"1"}) from exc
+            saved = db.execute("""SELECT payload_hash,status_code,response_json FROM idempotency_results
+                WHERE user_id=? AND route=? AND operation_key=?""",
+                (user['id'], 'POST /api/events', operation_key)).fetchone()
+            if saved:
+                if saved['payload_hash'] != payload_hash:
+                    _error(409, "IDEMPOTENCY_KEY_CONFLICT", "Этот ключ уже использован для другого события. Для новой операции нужен новый ключ.")
+                return JSONResponse(status_code=saved['status_code'], content=json.loads(saved['response_json']),
+                    headers={"Idempotency-Replayed":"true"})
+        # Date validation
+        raw_date = payload.get("date")
+        if raw_date is not None:
+            date_iso, _, date_status = _validate_manual_date(raw_date)
+            if date_status == "invalid":
+                _error(422, "INVALID_DATE",
+                       f"Р”Р°С‚Р° В«{raw_date}В» РЅРµ СЂР°СЃРїРѕР·РЅР°РЅР°. РСЃРїРѕР»СЊР·СѓР№С‚Рµ YYYY-MM-DD")
+        else:
+            date_iso = None
+
         iid = _current_import_id(db)
         if iid is None:
             _error(409, "NO_DATA", "РЎРЅР°С‡Р°Р»Р° РІС‹РїРѕР»РЅРёС‚Рµ РёРјРїРѕСЂС‚ РґР°РЅРЅС‹С…")
@@ -854,7 +880,7 @@ def create_event(
         _audit(db, user, f"create_event_{event_type}", "event", cur.lastrowid,
                {"animalId": animal_id})
 
-        return {
+        result = {
             "id": cur.lastrowid,
             "animalId": animal_id,
             "type": event_type,
@@ -863,6 +889,15 @@ def create_event(
             "createdBy": user["username"],
             "createdAt": now,
         }
+
+        if operation_key:
+            db.execute("""INSERT INTO idempotency_results
+                (user_id,route,operation_key,payload_hash,status_code,response_json,event_id,created_at)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (user['id'], 'POST /api/events', operation_key, payload_hash, 200,
+                 json.dumps(result, ensure_ascii=False), cur.lastrowid, now))
+            return JSONResponse(status_code=200, content=result, headers={"Idempotency-Replayed":"false"})
+        return result
 
 
 def _validate_manual_date(raw: str):

@@ -243,6 +243,19 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
 
+-- Successful operations only; committed atomically with the event and audit.
+CREATE TABLE IF NOT EXISTS idempotency_results (
+    user_id TEXT NOT NULL REFERENCES users(id),
+    route TEXT NOT NULL,
+    operation_key TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, route, operation_key)
+);
+
 -- ── Audit log ─────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

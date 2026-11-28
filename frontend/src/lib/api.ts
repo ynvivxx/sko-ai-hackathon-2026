@@ -255,8 +255,9 @@ export function getAnimalEvents(
   return request(`/api/animals/${animalId}/events?${q}`);
 }
 
-export function createEvent(body: Record<string, unknown>): Promise<EventItem> {
-  return request('/api/events', { method: 'POST', body: JSON.stringify(body) });
+export function createEvent(body: Record<string, unknown>, operationKey?: string): Promise<EventItem> {
+  return request('/api/events', { method: 'POST', body: JSON.stringify(body),
+    headers: operationKey ? { 'Idempotency-Key': operationKey } : undefined });
 }
 
 export function rebindEvent(eventId: string, animalId: string, note?: string): Promise<unknown> {
