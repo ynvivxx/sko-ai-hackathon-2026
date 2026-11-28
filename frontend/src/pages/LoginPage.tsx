@@ -1,7 +1,9 @@
 import { useState } from 'react'
+import { LockKeyhole } from 'lucide-react'
+import { Navigate } from 'react-router-dom'
+import { Brand } from '../components/Layout'
 import { useAuth } from '../contexts/AuthContext'
 import { ApiError, NetworkError } from '../lib/api'
-import { Navigate } from 'react-router-dom'
 
 export default function LoginPage() {
   const { user, login } = useAuth()
@@ -9,65 +11,38 @@ export default function LoginPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-
   if (user) return <Navigate to="/" replace />
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
     setError(null)
     setLoading(true)
     try {
       await login(username, password)
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.status === 401 ? 'Неверный логин или пароль' : err.message)
-      } else if (err instanceof NetworkError) {
-        setError('Сервер недоступен. Убедитесь, что backend запущен.')
-      } else {
-        setError('Ошибка входа')
-      }
+      if (err instanceof ApiError) setError(err.status === 401 ? 'Неверный логин или пароль' : err.message)
+      else if (err instanceof NetworkError) setError('Сервер недоступен. Проверьте подключение и повторите попытку.')
+      else setError('Ошибка входа')
     } finally {
       setLoading(false)
     }
   }
 
-  return (
-    <div className="min-h-screen bg-surface flex items-center justify-center">
-      <div className="bg-white border border-border rounded-[6px] w-80 p-8">
-        <h1 className="text-center mb-6">BoviD</h1>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <div>
-            <label className="label">Логин</label>
-            <input
-              className="input"
-              type="text"
-              value={username}
-              onChange={e => setUsername(e.target.value)}
-              autoComplete="username"
-              required
-            />
-          </div>
-          <div>
-            <label className="label">Пароль</label>
-            <input
-              className="input"
-              type="password"
-              value={password}
-              onChange={e => setPassword(e.target.value)}
-              autoComplete="current-password"
-              required
-            />
-          </div>
-          {error && (
-            <div className="text-xs text-err-text bg-err-bg border border-err-border rounded px-2 py-1.5">
-              {error}
-            </div>
-          )}
-          <button type="submit" className="btn-primary justify-center" disabled={loading}>
-            {loading ? 'Вход…' : 'Войти'}
-          </button>
+  return <main className="login-page">
+    <div className="login-cover" aria-hidden="true"></div>
+    <div className="login-content">
+      <Brand />
+      <div className="login-card">
+        <div className="metric-icon green"><LockKeyhole size={21} aria-hidden="true" /></div>
+        <h1>Вход в BoviID</h1>
+        <p>Войдите, чтобы открыть реестр и паспорта животных.</p>
+        <form onSubmit={submit}>
+          <label><span className="label">Логин</span><input className="input" value={username} onChange={event => setUsername(event.target.value)} autoComplete="username" required /></label>
+          <label><span className="label">Пароль</span><input className="input" type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" required /></label>
+          {error && <p role="alert" className="login-error">{error}</p>}
+          <button className="btn-primary" disabled={loading}>{loading ? 'Вход…' : 'Войти'}</button>
         </form>
       </div>
     </div>
-  )
+  </main>
 }

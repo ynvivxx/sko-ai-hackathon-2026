@@ -183,7 +183,7 @@ export default function ImportPage() {
           <label className="block"><span className="label">Новая книга Excel (.xlsx)</span><input
             ref={fileRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             disabled={uploading || !canImport}
-            className="block w-full text-sm border border-border-field rounded p-2 file:mr-3 file:border-0 file:rounded file:bg-surface file:px-3 file:py-1 file:text-text-primary"
+            className="file-picker block w-full text-sm border border-border-field rounded-lg p-4 file:mr-3 file:border-0 file:rounded-md file:bg-primary file:px-3 file:py-2 file:text-white"
             onChange={event => { setFile(event.target.files?.[0] ?? null); setError(null); setNotice(null) }}
           /></label>
           {file && <div className="flex flex-wrap items-center justify-between gap-2 bg-surface border border-border rounded p-3"><span className="break-all">Выбрано: <strong>{file.name}</strong> <span className="text-text-muted">({(file.size / 1024).toFixed(0)} КБ)</span></span><button type="button" className="btn-secondary" disabled={uploading} onClick={() => { setFile(null); setError(null); setNotice('Выбор файла очищен. Данные в базе не удалялись.'); if (fileRef.current) fileRef.current.value = '' }}>Очистить выбор</button></div>}

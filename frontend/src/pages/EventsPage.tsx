@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
+import { eventTypesForRole } from '../lib/roles'
 import { getAnimals, getAnimal, getAnimalEvents, createEvent, ApiError, NetworkError, type AnimalListItem } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
 import { EVENT_LABELS } from '../lib/presentation'
@@ -17,7 +18,7 @@ const FIELDS: Record<string, Field[]> = {
   milk_test: [{ key: 'milk_kg', label: 'Молоко, кг', type: 'number', required: true }, { key: 'fat_percent', label: 'Жир, %', type: 'number' }, { key: 'protein_percent', label: 'Белок, %', type: 'number' }, { key: 'scc', label: 'Соматические клетки, тыс./мл', type: 'number' }, { key: 'dim', label: 'Дней лактации', type: 'number' }],
   exit: [{ key: 'exit_type', label: 'Вид выбытия (продажа, падеж и др.)', required: true }, { key: 'reason', label: 'Причина' }, { key: 'live_weight_kg', label: 'Живой вес, кг', type: 'number' }, { key: 'act_number', label: 'Номер акта' }],
 }
-const ROLE_TYPES: Record<string, string[]> = { zootechnician: ['movement','insemination','calving','milk_test','exit'], veterinarian: ['treatment','vet_activity'], operator: ['milk_test'], manager: [] }
+
 function today() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` }
 // ---- Animal selector ----
 function AnimalSelector({ onSelect, selected }: {
@@ -92,7 +93,7 @@ export default function EventsPage() {
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const animalId = params.get('animalId')
-  const allowed = ROLE_TYPES[user?.role ?? ''] ?? []
+  const allowed = eventTypesForRole(user?.role)
   const [type, setType] = useState(allowed[0] ?? 'movement')
   const [date, setDate] = useState(today())
   const [values, setValues] = useState<Record<string, string>>({})

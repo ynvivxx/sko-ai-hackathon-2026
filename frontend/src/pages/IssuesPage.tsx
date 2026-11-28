@@ -286,7 +286,7 @@ export default function IssuesPage() {
         <div>
           <label className="label">Тип проблемы</label>
           <select
-            className="select w-64"
+            className="select w-64 max-w-full"
             value={codeFilter}
             onChange={e => { setCodeFilter(e.target.value); setReasonFilter(''); setOffset(0) }}
           >
@@ -303,7 +303,7 @@ export default function IssuesPage() {
       </div>
 
       {/* Table */}
-      <div className="panel overflow-hidden">
+      <div className="panel scroll-table">
         {isLoading && <div className="p-4 text-text-muted text-sm">Загрузка…</div>}
         {error && (
           <div className="p-4 space-y-2">
