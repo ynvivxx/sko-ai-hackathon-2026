@@ -16,6 +16,9 @@ export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }
   const [record, setRecord] = useState(treatment)
   const [fieldError, setFieldError] = useState('')
   const [refreshed, setRefreshed] = useState(false)
+  // Incremented after each successful re-read; used as key to force-remount
+  // MilkWithdrawalFields so defaultValue inputs reflect the latest server state.
+  const [formKey, setFormKey] = useState(0)
   const client = useQueryClient()
   useEffect(() => { if (dialog.current && !dialog.current.open) dialog.current.showModal() }, [])
 
@@ -34,6 +37,7 @@ export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }
     onSuccess: latest => {
       setRecord(latest)
       setRefreshed(true)
+      setFormKey(k => k + 1)
       save.reset()
     },
     onSettled: () => { locked.current = false },
@@ -66,12 +70,13 @@ export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }
         <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => dialog.current?.close()}><X size={20} aria-hidden="true" /></button>
       </header>
       <form className="manual-event-dialog-body manual-event-form" onSubmit={submit}>
-        {refreshed && <div role="status" className="event-form-warning">Сведения перечитаны. Сверьте сохранённый ввод перед отправкой.
+        {refreshed && <div role="status" className="event-form-warning">Сведения перечитаны. Поля формы обновлены из актуальной записи. Проверьте и сохраните.
           {record.review && <p>Последнее уточнение: {record.review.reviewedBy} · {formatMilkTime(record.review.reviewedAt)}{record.basis ? ' · ' + record.basis : ''}</p>}
         </div>}
-        <fieldset disabled={busy || conflict}><MilkWithdrawalFields initial={treatmentMilkFacts(treatment)} required /></fieldset>
+        {/* key forces remount of controlled inputs when server data changes after re-read */}
+        <fieldset key={formKey} disabled={busy || conflict}><MilkWithdrawalFields initial={treatmentMilkFacts(record)} required /></fieldset>
         {fieldError && <p role="alert" className="event-form-error">{fieldError}</p>}
-        {save.error && <p role="alert" className="event-form-error">{save.error.message}{conflict && ' Перечитайте запись и проверьте заполненные поля.'}</p>}
+        {save.error && <p role="alert" className="event-form-error">{conflict ? 'Запись уже изменил другой сотрудник. Нажмите «Перечитать запись» — поля формы обновятся из актуальной версии (локальный ввод будет заменён).' : save.error.message}</p>}
         {load.error && <p role="alert" className="event-form-error">Не удалось перечитать запись. {load.error.message}</p>}
         <div className="manual-event-footer">
           {conflict && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {

@@ -2,6 +2,8 @@ import { useRef, useState, useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { importFile, getImports, type ImportSummary, ApiError, NetworkError } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
+import DataNotice from '../components/DataNotice'
+import { oldImportGuidance } from '../lib/dataGuidance'
 
 function fmt(n: number | undefined | null) {
   if (n === null || n === undefined) return '—'
@@ -56,7 +58,7 @@ function ImportResult({ imp }: { imp: ImportSummary }) {
 
   return (
     <div className="space-y-4 mt-5">
-      {imp.requiresReprocessing && <div role="alert" className="p-3 border border-err-border bg-err-bg text-err-text rounded">Этот импорт обработан старой версией. История может быть неполной. Требуется повторная обработка исходной книги.</div>}
+      {imp.requiresReprocessing && <DataNotice guidance={oldImportGuidance} />}
       <div className="flex items-baseline gap-3">
         <span className="text-[15px] font-semibold text-text-primary">Результат импорта</span>
         <span className="mono text-xs text-text-muted">{imp.filename}</span>

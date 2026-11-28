@@ -5,6 +5,7 @@ from passport_fields import corrected_snapshot
 from datetime import datetime, timedelta
 from farm_time import FARM_TIMEZONE
 from milk_restrictions import parse_recorded_time
+from animal_domain import sex_category
 
 
 class EventRuleError(ValueError):
@@ -39,6 +40,8 @@ def validate_manual_fact(db, import_id, animal_id, raw_date, event_type, exclude
     if row is None:
         raise EventRuleError(409, 'ANIMAL_NOT_IN_IMPORT', 'Животное отсутствует в выбранном реестре; проверьте его идентификатор')
     snapshot = corrected_snapshot(db, animal_id, row)
+    if sex_category(snapshot.get('sex')) == 'male' and event_type in {'milk_test','calving','insemination'}:
+        raise EventRuleError(422,'EVENT_NOT_APPLICABLE','Это событие относится к самке. Проверьте пол или выбранное животное; исходная история сохраняется')
     birth, _, birth_status = normalize_date(snapshot.get('birth_date'))
     if birth_status == 'normalized' and birth and day < birth:
         raise EventRuleError(422, 'EVENT_BEFORE_BIRTH', 'Событие датировано раньше указанной даты рождения', {'birthDate':birth})

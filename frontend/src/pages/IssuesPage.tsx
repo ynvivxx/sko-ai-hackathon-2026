@@ -8,6 +8,8 @@ import {
   ApiError
 } from '../lib/api'
 import clsx from 'clsx'
+import DataNotice from '../components/DataNotice'
+import { problemGuidance } from '../lib/dataGuidance'
 import { useAuth } from '../contexts/AuthContext'
 
 const ISSUE_CODES = [
@@ -141,7 +143,7 @@ function ResolvePanel({ problem, onClose, onDone }: {
     },
     onError: (e: unknown) => {
       if (e instanceof ApiError) {
-        if (e.status === 403) setErr('Недостаточно прав')
+        if (e.status === 403) setErr('Подтвердить привязку может зоотехник. Передайте ему исходную строку и описание проблемы.')
         else setErr(e.message)
       } else setErr('Ошибка при сохранении')
     },
@@ -167,6 +169,8 @@ function ResolvePanel({ problem, onClose, onDone }: {
               )}
             </div>
           </div>
+
+          <DataNotice guidance={problemGuidance(problem.code)} />
 
           {/* Source row values */}
           {srcRow && (

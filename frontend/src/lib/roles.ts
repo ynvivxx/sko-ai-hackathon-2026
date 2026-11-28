@@ -8,6 +8,17 @@ export function eventTypesForRole(role?: string): readonly string[] {
   return eventTypes[role ?? ''] ?? []
 }
 
+export function sexCategory(sex?: string | null) {
+  const value = (sex ?? '').trim().toLowerCase()
+  if (['бычок','бык','самец','male','m'].includes(value)) return 'male'
+  if (['тёлка','телка','тёлочка','телочка','корова','самка','female','f'].includes(value)) return 'female'
+  return 'unknown'
+}
+
+export function eventTypesForAnimal(role?: string, sex?: string | null) {
+  return eventTypesForRole(role).filter(type => sexCategory(sex) !== 'male' || !['milk_test','insemination','calving'].includes(type))
+}
+
 export function canChangeEvent(role: string | undefined, event: {
   type: string
   source?: { kind: string } | null

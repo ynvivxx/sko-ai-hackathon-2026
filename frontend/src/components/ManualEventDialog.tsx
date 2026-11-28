@@ -31,6 +31,7 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
   const [choice, setChoice] = useState<AnimalChoice | null | undefined>(undefined)
   const [note, setNote] = useState('')
   const [formError, setFormError] = useState('')
+  const [refreshed, setRefreshed] = useState(false)
   const requestPending = useRef(false)
   const correcting = action.kind === 'correct'
   const treatment = correcting && event.type === 'treatment'
@@ -67,10 +68,10 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
       setChoice(undefined)
       setNote('')
       setFormError('')
+      setRefreshed(true)
       update.reset()
       void invalidate()
-    },
-    onSettled: () => { requestPending.current = false; onBusy(false) },
+    },    onSettled: () => { requestPending.current = false; onBusy(false) },
   })
 
   const conflict = update.error instanceof ApiError && update.error.code === 'EVENT_VERSION_CONFLICT'
@@ -114,7 +115,8 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
 
   return <form className="manual-event-form" onSubmit={submit}>
     {event.recordStatus === 'cancelled' && <p className="event-form-warning" role="status">Запись уже отменена. Её можно посмотреть в истории изменений.</p>}
-    <fieldset key={milkConfirmation ? 'milk' : event.version} className="manual-event-fields" disabled={busy || changedElsewhere || !canSubmit}>
+    {refreshed && <p className="event-form-warning" role="status">Сведения перечитаны из актуальной версии. Поля формы обновлены. Проверьте и сохраните.</p>}
+    <fieldset key={milkConfirmation ? `milk-${event.version}` : event.version} className="manual-event-fields" disabled={busy || changedElsewhere || !canSubmit}>
       {!milkConfirmation && (correcting ? <>
         <div className="manual-event-animal"><p className="label">Животное</p><AnimalSelector selected={selected} onSelect={setChoice} /></div>
         <label><span className="label">Дата события *</span><input className="input" type="date" name="event-date" defaultValue={event.date ?? ''} required /></label>
@@ -141,8 +143,7 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
         value={note} onChange={input => setNote(input.target.value)} /></label>}
     </fieldset>
     {formError && <p className="event-form-error" role="alert">{formError}</p>}
-    {update.error && <p className="event-form-error" role="alert">{conflict && !milkConfirmation ? 'Запись уже изменил другой сотрудник. Перечитайте запись, чтобы проверить изменения и заново заполнить форму.' : update.error.message}
-      {conflict && milkConfirmation && ' Перечитайте запись и сверьте сохранённый ввод перед отправкой.'}</p>}
+    {update.error && <p className="event-form-error" role="alert">{conflict ? 'Запись уже изменил другой сотрудник. Нажмите «Перечитать запись» — поля формы обновятся из актуальной версии (локальный ввод будет заменён).' : update.error.message}</p>}
     {reread.error && <p className="event-form-error" role="alert">Не удалось перечитать запись. {reread.error.message}</p>}
     <div className="manual-event-footer">
       {changedElsewhere && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {

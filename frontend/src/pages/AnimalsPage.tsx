@@ -5,16 +5,19 @@ import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import { getAnimals, getAnimal, getSourceRow } from '../lib/api'
 import { dateLabel, FIELD_LABELS, NOT_SPECIFIED } from '../lib/presentation'
-import { eventTypesForRole } from '../lib/roles'
+import { eventTypesForAnimal, sexCategory } from '../lib/roles'
 import { useAuth } from '../contexts/AuthContext'
 import PassportEventSection from '../components/PassportEventSection'
 import PassportMilkRestrictions from '../components/PassportMilkRestrictions'
 import { PASSPORT_TABS, passportTab, type PassportTab } from '../lib/passportSections'
 import PassportEditor from '../components/PassportEditor'
+import LactationsPanel from '../components/LactationsPanel'
+import DataNotice from '../components/DataNotice'
+import { missingGuidance, missingSummary, problemGuidance } from '../lib/dataGuidance'
 
 const PAGE_SIZE = 30
 const statusLabels: Record<string, string> = { active: 'В стаде', exited: 'Выбыло', unknown: 'Статус не определён' }
-function PassportTabs({ tab, onTab }: { tab: PassportTab; onTab: (key: PassportTab['key']) => void }) {
+function PassportTabs({ tab, onTab, male }: { tab: PassportTab; onTab: (key: PassportTab['key']) => void; male: boolean }) {
   return <div className="panel passport-tabs" role="tablist" aria-label="Разделы паспорта" onKeyDown={event => {
     const current = PASSPORT_TABS.indexOf(tab)
     const next = {
@@ -31,7 +34,7 @@ function PassportTabs({ tab, onTab }: { tab: PassportTab; onTab: (key: PassportT
   }}>
     {PASSPORT_TABS.map(item => <button key={item.key} id={'passport-tab-' + item.key} type="button" role="tab"
       aria-selected={item.key === tab.key} aria-controls="passport-section" tabIndex={item.key === tab.key ? 0 : -1} onClick={() => onTab(item.key)}>
-      {item.label}
+      {item.label}{male && ['milk','reproduction'].includes(item.key) ? ' · не применимо' : ''}
     </button>)}
   </div>
 }
@@ -72,8 +75,6 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
   onEventOffset: (offset: number) => void
 }) {
   const { user } = useAuth()
-  const canEdit = user?.role === 'zootechnician'
-  const canAddEvent = eventTypesForRole(user?.role).length > 0
   const [editing, setEditing] = useState(false)
   const [sourceRowId, setSourceRowId] = useState<string | null>(null)
   const passportQuery = useQuery({ queryKey: ['animal', animalId, asOf, importId], queryFn: () => getAnimal(animalId, { as_of: asOf, import_id: importId }) })
@@ -83,6 +84,10 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
   if (!passport) return null
 
   const { identity, computedState: state } = passport
+  const male = sexCategory(identity.sex) === 'male'
+  const currentDay = new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().slice(0,10)
+  const canEdit = user?.role === 'zootechnician' && (!asOf || asOf === currentDay)
+  const canAddEvent = eventTypesForAnimal(user?.role, identity.sex).length > 0
   const missing = passport.completeness.missing
   const corrections = identity.corrections ?? []
   const conflicts = Object.entries(identity.conflicts ?? {})
@@ -91,8 +96,8 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
     ['Дата рождения', identity.birthDate && dateLabel(identity.birthDate), identity.birthDate && (corrections.some(item => item.field === 'birth_date') ? 'Исправлено сотрудником' : 'Из реестра')],
     ['Порода', identity.breed],
     ['Пол', identity.sex],
-    ['Мать', identity.mother],
-    ['Отец', identity.father],
+    ['Мать', passport.parentReferences?.mother.display ?? identity.mother, 'Исходное обозначение; родство автоматически не подтверждается'],
+    ['Отец', passport.parentReferences?.father.display ?? identity.father, 'Исходное обозначение; родство автоматически не подтверждается'],
   ]
 
   return <div className="passport-stack">
@@ -111,13 +116,24 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
       <div className="identity-footer">
         <p>Состояние на <time dateTime={state.asOfDate}>{dateLabel(state.asOfDate)}</time></p>
         <div className="identity-actions">
-          {canEdit && <button className="btn-secondary" type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}><Pencil size={15} aria-hidden="true" />Исправить сведения</button>}
+          {canEdit ? (
+            <button className="btn-secondary" type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}><Pencil size={15} aria-hidden="true" />Исправить сведения</button>
+          ) : (
+            <span className="text-xs text-text-muted self-center" title="Редактирование паспорта доступно зоотехнику">Редактирование доступно зоотехнику</span>
+          )}
           {canAddEvent && <Link className="btn-primary" to={'/events?animalId=' + encodeURIComponent(passport.id)}><Plus size={17} aria-hidden="true" />Добавить событие</Link>}
         </div>
       </div>
     </section>
     {editing && <PassportEditor passport={passport} onClose={() => setEditing(false)} />}
-    <PassportTabs tab={tab} onTab={onTab} />
+    <PassportTabs tab={tab} onTab={onTab} male={male} />
+    {male && ['milk','reproduction'].includes(tab.key) && <DataNotice guidance={{title:'Раздел не применим к самцу',meaning:'Если ниже есть записи доек, осеменений или отёлов, они требуют проверки пола или привязки. Исходная история не удалена.',next:'Сверьте пол и исходную запись. Зоотехник уточняет ошибочный пол в паспорте или разбирает привязку в «Качестве данных».',owner:'Зоотехник',level:'info'}}>
+      {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить пол в паспорте</button>}<Link className="text-action" to="/issues">Открыть качество данных</Link>
+    </DataNotice>}
+    {sexCategory(identity.sex) === 'unknown' && <DataNotice guidance={{title:'Пол животного не подтверждён',meaning:'Нельзя уверенно определить применимость производственных событий только по этой карточке.',next:'Сверьте животное и исходную строку. Подтверждённый пол укажите через «Исправить сведения»; при отсутствии основания оставьте поле неизвестным.',owner:'Зоотехник',level:'review'}}>
+      {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
+    </DataNotice>}
+    {user?.role === 'zootechnician' && !canEdit && <p className="passport-notice">Это исторический срез. <Link className="text-action" to={'/animals?animalId='+encodeURIComponent(passport.id)}>Открыть текущие сведения для исправления</Link></p>}
     <div id="passport-section" className="passport-tab-panel" role="tabpanel" aria-labelledby={'passport-tab-' + tab.key} tabIndex={0}>
     {tab.key === 'overview' ? <section className="panel passport-profile">
       <div className="panel-heading"><h2><ClipboardList size={19} aria-hidden="true" /> Сведения и происхождение</h2></div>
@@ -125,19 +141,34 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
         <dt>{label}</dt><dd className={clsx(!value && 'text-text-muted')}>{value || NOT_SPECIFIED}</dd>
         {source && <dd className="profile-source">{source}</dd>}
       </div>)}</dl>
-      {missing.length > 0 && <div className="passport-notice">
-        <TriangleAlert size={18} aria-hidden="true" />
-        <div><strong>Есть пропуски в реестре</strong><p>{missing.map(code => FIELD_LABELS[code] ?? code).join(', ')}.</p></div>
-      </div>}
-      {conflicts.length > 0 && <div className="passport-notice is-error"><TriangleAlert size={18} aria-hidden="true" /><div><strong>В источниках есть противоречия</strong>{conflicts.map(([field, values]) => <p key={field}>{FIELD_LABELS[field] ?? field}: {values.map(String).join(' / ')}</p>)}</div></div>}
-      {!!state.contradictions?.length && <div className="passport-notice"><TriangleAlert size={18} aria-hidden="true" /><div>{state.contradictions.map((item, index) => <p key={index}>{item}</p>)}</div></div>}
-      {invalidNumbers.length > 0 && <details className="passport-detail"><summary>Числовые показатели для проверки ({invalidNumbers.length})</summary>{invalidNumbers.map(problem => <div className="mt-2" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-action" onClick={() => setSourceRowId(String(problem.source?.sourceRowId))}>Открыть исходную строку</button>}</div>)}</details>}
+      {(['mother','father'] as const).map(field => {
+        const ref = passport.parentReferences?.[field]
+        return ref?.display && <p className="passport-detail" key={field}>{field === 'mother' ? 'Мать' : 'Отец'}: {ref.candidateCount ? `Кандидатов по точной ссылке: ${ref.candidateCount}. Совпадение не подтверждает родство.` : 'Точное соответствие в справочнике не найдено.'}
+          {ref.candidates.map(candidate => candidate.kind === 'animal' ? <Link className="text-action ml-2" key={candidate.id} to={'/animals?animalId='+encodeURIComponent(candidate.id)}>Проверить кандидата: {candidate.label}</Link> : <span className="ml-2" key={candidate.id}>Кандидат в справочнике быков: {candidate.label}</span>)}
+        </p>
+      })}
+      {!!passport.registrySources?.length && <details className="passport-detail"><summary>Исходные строки реестра · {passport.registrySources.length}</summary>{passport.registrySources.map(source => <button key={source.id} className="text-action mr-3" onClick={() => setSourceRowId(String(source.id))}>{source.sheet}, строка {source.row}</button>)}</details>}
+      {missing.length > 0 && <DataNotice guidance={missingGuidance(missing, state.currentGroup)}>
+        {canEdit && missingGuidance(missing, state.currentGroup).level !== 'info' && missing.some(code => code !== 'INJ') && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
+        {canEdit && missing.includes('INJ') && <Link className="text-action" to="/imports">Открыть импорт</Link>}
+        {missing.includes('GROUP') && state.currentGroup && <button className="text-action" onClick={() => onTab('movements')}>Посмотреть перемещения</button>}
+      </DataNotice>}
+      {conflicts.length > 0 && <DataNotice guidance={{...problemGuidance('CONTRADICTING_REGISTRY_DATA'), title:'В источниках есть противоречия', meaning:conflicts.map(([field, values]) => `${FIELD_LABELS[field] ?? field}: ${values.map(String).join(' / ')}`).join('; ') + '. Спорные значения требуют сверки.'}}>
+        {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
+        {passport.registrySources?.map(source => <button key={source.id} className="text-action" onClick={() => setSourceRowId(String(source.id))}>Источник: {source.sheet}, строка {source.row}</button>)}
+        <Link className="text-action" to="/issues">Открыть качество данных</Link>
+      </DataNotice>}
+      {state.contradictions?.map((message,index) => <DataNotice key={index} guidance={{...problemGuidance('STATE_CONTRADICTION'),title:message,meaning:'Сведения о состоянии требуют проверки на выбранную дату.',next:'Сравните выбранную дату, исходный реестр и журнал событий. Подтверждённые сведения уточняет зоотехник; история остаётся доступной.'}}>
+        <button className="text-action" onClick={() => onTab('all')}>Открыть историю</button>
+      </DataNotice>)}
+      {invalidNumbers.length > 0 && <details className="passport-detail"><summary>Числовые показатели для проверки ({invalidNumbers.length})</summary><DataNotice guidance={problemGuidance('INVALID_NUMBER')} />{invalidNumbers.map(problem => <div className="mt-2" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-action" onClick={() => setSourceRowId(String(problem.source?.sourceRowId))}>Открыть исходную строку</button>}</div>)}</details>}
       {corrections.length > 0 && <details className="passport-detail"><summary>Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
     </section> : <>
-      {tab.key === 'health' && <PassportMilkRestrictions animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
+      {tab.key === 'health' && !male && <PassportMilkRestrictions animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
         importId={importId} asOf={asOf} onSource={setSourceRowId} />}
-      <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
-        importId={importId} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />
+      {tab.key === 'milk' && !male ? <LactationsPanel animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }} importId={importId} asOf={asOf} onSource={setSourceRowId}/>
+        : <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
+          importId={importId} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />}
     </>}
     </div>
     {sourceRowId && <SourceRowPanel sourceRowId={sourceRowId} onClose={() => setSourceRowId(null)} />}
@@ -238,12 +269,14 @@ export default function AnimalsPage() {
               if (selectedId === animal.id) return
               const next = new URLSearchParams(params)
               next.set('animalId', animal.id)
+              next.delete('lactation')
+              next.delete('lactation_offset')
               next.delete('event_offset')
               setParams(next)
             }}>
               <span className="registry-mark"><Tag size={16} aria-hidden="true" /></span>
               <span className="registry-person"><strong>{animal.name || (animal.inventoryNumber ? '№ ' + animal.inventoryNumber : 'Без клички')}</strong><span>{animal.name && animal.inventoryNumber && '№ ' + animal.inventoryNumber + ' · '}{animal.inj || 'ИНЖ не указан'}</span>
-                {!!animal.missing.length && <small>Есть пропуски</small>}</span>
+                {!!animal.missing.length && <small title="Откройте паспорт: там указаны последствия, ответственный и способ уточнения">Нет в реестре: {missingSummary(animal.missing)}</small>}</span>
               <Status category={animal.statusCategory} />
             </button>
           </li>)}

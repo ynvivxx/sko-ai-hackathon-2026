@@ -1,7 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
-import { Search, TriangleAlert } from 'lucide-react'
+import { Search } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import MilkStatusBadge from '../components/MilkStatusBadge'
+import DataNotice from '../components/DataNotice'
+import { unassignedTreatmentGuidance } from '../lib/dataGuidance'
 import { getMilkRestrictions } from '../lib/api'
 import { formatMilkTime, loadMilkPage, MILK_END_UNKNOWN, MILK_LABELS, MILK_STATUSES } from '../lib/milkRestrictions'
 import { NOT_SPECIFIED } from '../lib/presentation'
@@ -40,7 +42,7 @@ export default function MilkRestrictionsPage() {
 
   return <div className="dashboard">
     <div className="page-heading">
-      <div><h1>Ограничения по молоку</h1><p>Подтверждённые ограничения и лечения, которые ждут уточнения</p></div>
+      <div><h1>Ограничения по молоку</h1><p>Подтверждённые ограничения и лечения, которые ждут уточнения. Самцы исключены; список не подтверждает текущую лактацию.</p></div>
       {page && <p>По состоянию на {formatMilkTime(page.at)}</p>}
     </div>
     <section className="panel milk-filters" aria-label="Фильтры ограничений">
@@ -59,10 +61,9 @@ export default function MilkRestrictionsPage() {
       </select></label>
       <label className="milk-exited-filter"><input type="checkbox" checked={filters.include_exited} onChange={event => update('include_exited', event.target.checked ? 'true' : undefined)} /> Включить выбывших</label>
     </section>
-    {!!page?.unassignedTreatments && <div className="milk-warning" role="note"><TriangleAlert size={19} aria-hidden="true" /><div>
-      <strong>Лечения без подтверждённой привязки · {count.format(page.unassignedTreatments)}</strong>
-      <p>Эти записи относятся ко всему импорту. Их нельзя приписать конкретной корове.</p>
-    </div></div>}
+    {!!page?.unassignedTreatments && <DataNotice guidance={{...unassignedTreatmentGuidance,title:`Лечения без подтверждённой привязки · ${count.format(page.unassignedTreatments)}`}}>
+      <Link className="text-action" to="/issues">Открыть качество данных</Link>
+    </DataNotice>}
     {query.isPending && <p className="panel section-note" role="status">Загрузка ограничений…</p>}
     {query.error && <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось загрузить ограничения. {query.error.message}</p>
       <button type="button" className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}

@@ -74,7 +74,7 @@ class PassportUIRegression(unittest.TestCase):
         self.assertEqual(original["identity"]["mother"], "M1")
         self.assertEqual(original["computedState"]["currentGroup"], "Старая группа")
         response = self.client.patch(f"/api/animals/{self.animal}/fields", headers=self.headers,
-            json={"fields": {"mother": "M2", "current_group": "Подтверждённая группа"}, "note": "Сверено с журналом"})
+            json={"fieldVersion": original["fieldVersion"], "fields": {"mother": "M2", "current_group": "Подтверждённая группа"}, "note": "Сверено с журналом"})
         self.assertEqual(response.status_code, 200, response.text)
         import_workbook(self.file, reprocess=True)
         current = self.client.get(f"/api/animals/{self.animal}", headers=self.headers).json()

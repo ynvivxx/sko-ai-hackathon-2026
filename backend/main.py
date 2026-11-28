@@ -22,6 +22,7 @@ import secrets
 import sqlite3
 import tempfile
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import BadZipFile
@@ -51,10 +52,23 @@ from importer import import_workbook, classify_status, compute_payload_hash, nor
 from schemas import validate_event_data
 from state import compute_animal_state
 from passport_fields import corrected_snapshot, FIELDS as CORRECTION_FIELDS
+from passport_fields import field_version
+from animal_domain import parent_references, sex_category
 from legacy_identity import canonical_id
 import db as database_module
 import os
 import env_loader  # Automatically loads .env if present
+
+# ---------------------------------------------------------------------------
+# Thread pool for running blocking Excel imports off the async event loop.
+# Single worker: serialises concurrent uploads (SQLite single-writer), returns
+# a clear 409 when a second import arrives while the first is in progress.
+# ---------------------------------------------------------------------------
+import asyncio
+import threading
+
+_import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bovid-import")
+_import_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # DB path: override via BOVID_DB environment variable
@@ -227,6 +241,16 @@ def _paginate(sql: str, params: list, limit: int, offset: int, db):
 
 
 def _current_import_id(db) -> str | None:
+    try:
+        pointer = db.execute(
+            "SELECT import_id FROM active_import_pointer WHERE singleton_id = 1"
+        ).fetchone()
+        if pointer and pointer[0]:
+            imp = db.execute("SELECT 1 FROM imports WHERE id=? AND status='completed'", (pointer[0],)).fetchone()
+            if imp:
+                return pointer[0]
+    except (sqlite3.OperationalError, sqlite3.DatabaseError):
+        pass
     row = db.execute(
         "SELECT id FROM imports WHERE status='completed' ORDER BY julianday(imported_at) DESC LIMIT 1"
     ).fetchone()
@@ -355,31 +379,85 @@ async def upload_import(
     finally:
         db.close()
 
-    # Write to temp file and import — always cleaned up
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Use a fixed safe name, never the user-supplied filename as a path component
-        safe_path = Path(tmpdir) / "upload.xlsx"
-        safe_path.write_bytes(content)
-        try:
-            import_id = import_workbook(safe_path, allow_partial=allow_partial, reprocess=reprocess)
-        except ValueError as exc:
-            _error(400, "MISSING_SHEETS", str(exc))
-        except (BadZipFile, InvalidFileException, EOFError):
-            _error(400, "INVALID_WORKBOOK", "Не удалось прочитать XLSX. Файл повреждён или не является книгой Excel.")
+    # Write to temp file; run the blocking import in a thread pool so the
+    # HTTP event loop stays free for health-checks and reads during processing.
+    if not _import_lock.acquire(blocking=False):
+        _error(409, "IMPORT_IN_PROGRESS",
+               "Импорт уже выполняется. Дождитесь завершения и повторите попытку.")
 
-        # Store original filename
-        reused = import_id in known_ids
-        with connect() as db:
-            if not reused:
-                db.execute(
-                    "UPDATE imports SET file_name=? WHERE id=?",
-                    (file.filename, import_id),
-                )
-            _audit(db, user, "import_reused" if reused else "import", "import", import_id)
+    loop = asyncio.get_running_loop()
+    try:
+        future = loop.run_in_executor(_import_executor,
+            lambda: _run_import_job(content,file.filename,allow_partial,reprocess,known_ids,user))
+    except BaseException:
+        _import_lock.release()
+        raise
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # The worker owns both the lock and temporary file until completion.
+        # Observe a detached error without cancelling that worker.
+        future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        raise
+    except ValueError as exc:
+        msg = str(exc)
+        if "INVALID_REGISTRY_HEADERS" in msg or "не содержит обязательных столбцов" in msg:
+            _error(400,"INVALID_REGISTRY_HEADERS",msg)
+        if "EMPTY_REGISTRY" in msg or "не содержит ни одной строки" in msg or "не содержит строки заголовков" in msg:
+            _error(400,"EMPTY_REGISTRY",msg)
+        _error(400,"MISSING_SHEETS",msg)
+    except (BadZipFile,InvalidFileException,EOFError):
+        _error(400,"INVALID_WORKBOOK","Не удалось прочитать XLSX. Файл повреждён или не является книгой Excel.")
 
+
+def _run_import_job(content, filename, allow_partial, reprocess, known_ids, user):
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            safe_path = Path(tmpdir)/'upload.xlsx'
+            safe_path.write_bytes(content)
+            import_id = import_workbook(safe_path,allow_partial=allow_partial,reprocess=reprocess)
+            reused = import_id in known_ids
+            with connect() as db:
+                if not reused:
+                    db.execute('UPDATE imports SET file_name=? WHERE id=?',(filename,import_id))
+                row = db.execute('SELECT * FROM imports WHERE id=?',(import_id,)).fetchone()
+                if row['status']=='completed':
+                    db.execute('''CREATE TABLE IF NOT EXISTS active_import_pointer (
+                        singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+                        import_id TEXT NOT NULL REFERENCES imports(id), activated_at TEXT NOT NULL)''')
+                    db.execute('''INSERT INTO active_import_pointer(singleton_id,import_id,activated_at) VALUES(1,?,?)
+                        ON CONFLICT(singleton_id) DO UPDATE SET import_id=excluded.import_id,activated_at=excluded.activated_at''',
+                        (import_id,datetime.now(timezone.utc).isoformat()))
+                _audit(db,user,'import_reused' if reused else 'import','import',import_id)
+                return {**_format_import(row),'reused':reused,'submittedFileName':filename}
+    finally:
+        _import_lock.release()
+
+
+@app.post("/api/imports/{import_id}/activate")
+def activate_import(import_id: str, user: dict = Depends(require_permission("import"))):
     with connect() as db:
+        _begin_event_write(db)
         row = db.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
-        return {**_format_import(row), "reused": reused, "submittedFileName": file.filename}
+        if row is None:
+            _error(404, "NOT_FOUND", "Импорт не найден")
+        if row["status"] != "completed":
+            _error(409, "IMPORT_NOT_COMPLETED", "Активировать можно только успешно завершённый импорт")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS active_import_pointer (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                import_id TEXT NOT NULL REFERENCES imports(id),
+                activated_at TEXT NOT NULL
+            )
+        """)
+        now = datetime.now(timezone.utc).isoformat()
+        db.execute("""
+            INSERT INTO active_import_pointer (singleton_id, import_id, activated_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(singleton_id) DO UPDATE SET import_id=excluded.import_id, activated_at=excluded.activated_at
+        """, (import_id, now))
+        _audit(db, user, "activate_import", "import", import_id, {"newActive": import_id})
+        return {"importId": import_id, "status": "activated", "activatedAt": now}
 
 
 @app.get("/api/imports/{import_id}")
@@ -402,8 +480,9 @@ def list_imports(
             "SELECT * FROM imports ORDER BY julianday(imported_at) DESC",
             [], limit, offset, db,
         )
+        current_active = _current_import_id(db)
         return {
-            "items": [_format_import(r) for r in rows],
+            "items": [{**_format_import(r), "isActive": r["id"] == current_active} for r in rows],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -490,9 +569,10 @@ def _herd_items(db, iid, cutoff, search=None):
     return items
 
 
-def _filter_herd(items, status=None, group=None, incomplete=None, needs_review=None, without_history=None):
+def _filter_herd(items, status=None, group=None, incomplete=None, needs_review=None, without_history=None, include_unborn=False):
     return [item for item in items
-        if (not status or (item['statusCategory'] == status if status in ('active','exited','unknown') else status.casefold() in str(item['status']).casefold()))
+        if (include_unborn or not item.get('excludedByBirthDate'))
+        and (not status or (item['statusCategory'] == status if status in ('active','exited','unknown') else status.casefold() in str(item['status']).casefold()))
         and (group is None or item['currentGroup'] == group)
         and (incomplete is None or item['incomplete'] == incomplete)
         and (needs_review is None or item['needsReview'] == needs_review)
@@ -505,9 +585,10 @@ def herd_summary(import_id: str | None = Query(None), as_of: str | None = Query(
     with connect() as db:
         iid = import_id or _current_import_id(db)
         items = _herd_items(db, iid, cutoff) if iid else []
-        groups = sorted({item['currentGroup'] for item in items})
+        born_items = [it for it in items if not it.get('excludedByBirthDate')]
+        groups = sorted({item['currentGroup'] for item in born_items if item['currentGroup'] is not None})
         missing = {}
-        for item in items:
+        for item in born_items:
             for field in item['missing']:
                 missing[field] = missing.get(field, 0) + 1
         attention = {r['code']: r['cnt'] for r in db.execute('SELECT code,COUNT(*) AS cnt FROM problems WHERE import_id=? AND resolved_at IS NULL GROUP BY code', (iid,))}
@@ -516,11 +597,11 @@ def herd_summary(import_id: str | None = Query(None), as_of: str | None = Query(
         return {
             'importId': iid, 'dataAsOf': imp['imported_at'] if imp else None,
             'asOfDate': cutoff, 'timezone': 'UTC+5',
-            'animals': {'total': len(items), **{status: len(_filter_herd(items, status=status)) for status in ('active','exited','unknown')},
-                'incomplete': len(_filter_herd(items, incomplete=True)),
-                'needsReview': len(_filter_herd(items, needs_review=True)),
-                'withoutHistory': len(_filter_herd(items, without_history=True))},
-            'groups': [{'name': group, 'count': len(_filter_herd(items, group=group))} for group in groups],
+            'animals': {'total': len(born_items), **{status: len(_filter_herd(born_items, status=status)) for status in ('active','exited','unknown')},
+                'incomplete': len(_filter_herd(born_items, incomplete=True)),
+                'needsReview': len(_filter_herd(born_items, needs_review=True)),
+                'withoutHistory': len(_filter_herd(born_items, without_history=True))},
+            'groups': [{'name': group, 'count': len(_filter_herd(born_items, group=group))} for group in groups],
             'attention': attention,
             'unassignedEvents': db.execute("SELECT COUNT(*) FROM events WHERE import_id=? AND animal_id IS NULL AND record_status='active'", (iid,)).fetchone()[0],
         }
@@ -556,10 +637,12 @@ def _format_animal_summary(row, db=None, as_of=None, import_id=None, precomputed
         status = state["status"]
         status_category = state["statusCategory"]
         current_group = state["currentGroup"]
+        excluded_by_birth_date = state.get("excludedByBirthDate", False)
     else:
         status = row["status"]
         status_category = classify_status(row["status"])
         current_group = row["current_group"]
+        excluded_by_birth_date = False
 
     return {
         "id": row["animal_id"],
@@ -571,6 +654,7 @@ def _format_animal_summary(row, db=None, as_of=None, import_id=None, precomputed
         "statusCategory": status_category,
         "currentGroup": current_group,
         "missing": json.loads(row["missing_json"] or "[]"),
+        "excludedByBirthDate": excluded_by_birth_date,
     }
 
 
@@ -627,9 +711,20 @@ def animal_detail(
         ).fetchall()
 
         computed_state = compute_animal_state(db, animal_id, snapshot, as_of=as_of, import_id=iid)
+        source_records = {r['id']:dict(r) for r in db.execute('''SELECT DISTINCT s.id,s.sheet_name sheet,s.source_row row
+            FROM source_rows s JOIN animal_identifiers a ON a.source_row_id=s.id
+            WHERE a.animal_id=? AND s.import_id=? AND s.sheet_name='Реестр' ''',(animal_id,iid))}
+        for problem in problems:
+            details = json.loads(problem['details_json'] or '{}')
+            for row_number in details.get('rows',[]) if isinstance(details,dict) else []:
+                r = db.execute("SELECT id,sheet_name sheet,source_row row FROM source_rows WHERE import_id=? AND sheet_name='Реестр' AND source_row=?",(iid,row_number)).fetchone()
+                if r: source_records[r['id']] = dict(r)
 
         return {
             "id": animal_id,
+            "fieldVersion": field_version(snapshot),
+            "parentReferences": parent_references(db,snapshot,iid),
+            "registrySources": list(source_records.values()),
             "createdAt": animal["created_at"],
             "updatedAt": animal["updated_at"],
             "identity": _format_snapshot(snapshot),
@@ -658,6 +753,7 @@ def _format_snapshot(s: dict | None) -> dict:
         "inj": s["inj"],
         "name": s["name"],
         "sex": s["sex"],
+        "sexCategory": sex_category(s['sex']),
         "breed": s["breed"],
         "birthDate": s["birth_date"],
         "mother": s["mother"],
@@ -677,7 +773,7 @@ def correct_animal_fields(animal_id: str, payload: dict = Body(...),
     fields = payload.get("fields")
     note = str(payload.get("note") or "").strip()
     if not isinstance(fields, dict) or not fields or set(fields) - CORRECTION_FIELDS:
-        _error(422, "INVALID_FIELDS", "Допустимы кличка, порода, дата рождения, мать, отец и группа")
+        _error(422, "INVALID_FIELDS", "Допустимы кличка, пол, порода, дата рождения, мать, отец, группа и инвентарный номер")
     if not note:
         _error(422, "NOTE_REQUIRED", "Укажите основание исправления")
     cleaned = {}
@@ -685,20 +781,46 @@ def correct_animal_fields(animal_id: str, payload: dict = Body(...),
         if value is not None and not isinstance(value, str):
             _error(422, "INVALID_FIELD_VALUE", "Значение поля должно быть текстом")
         value = value.strip() if value is not None else None
+        if field == 'sex' and value and sex_category(value) == 'unknown':
+            _error(422,'INVALID_SEX','Укажите самец/самка или оставьте поле пустым, если пол не подтверждён')
+        if field == 'inventory_number' and not value:
+            _error(422,'INVALID_INVENTORY_NUMBER','Укажите подтверждённый номер; очистка номера не разрешает конфликт')
         if field == "birth_date" and value:
             try:
                 parsed = datetime.strptime(value, "%Y-%m-%d").date()
-                if parsed > datetime.now(timezone.utc).date():
+                if parsed.isoformat() > cutoff_date():
                     raise ValueError()
             except ValueError:
                 _error(422, "INVALID_DATE", "Дата рождения должна быть действительной датой не в будущем")
         cleaned[field] = value or None
     with connect() as db:
+        _begin_event_write(db)
         animal_id = canonical_id(db, animal_id)
         iid = _current_import_id(db)
         before = _snapshot_for_import(db, animal_id, iid) if iid else None
         if before is None:
             _error(404, "NOT_FOUND", "Паспорт животного не найден")
+        if not isinstance(payload.get('fieldVersion'),str):
+            _error(422,'FIELD_VERSION_REQUIRED','Обновите паспорт перед исправлением и передайте fieldVersion')
+        if payload['fieldVersion'] != field_version(before):
+            _error(409,'PASSPORT_VERSION_CONFLICT','Паспорт изменился. Перечитайте актуальные сведения перед исправлением')
+
+        # Check uniqueness when correcting inventory_number
+        if "inventory_number" in cleaned and cleaned["inventory_number"]:
+            new_inv = normalize_key(cleaned["inventory_number"])
+            cleaned['inventory_number'] = new_inv
+            existing = db.execute("""
+                SELECT animal_id FROM animal_identifiers
+                WHERE id_type='inventory' AND value=? AND animal_id != ?
+            """, (new_inv, animal_id)).fetchone()
+            if not existing and iid:
+                existing = db.execute("""
+                    SELECT animal_id FROM animal_snapshots
+                    WHERE import_id=? AND inventory_number=? AND animal_id != ?
+                """, (iid, new_inv, animal_id)).fetchone()
+            if existing:
+                _error(409, "IDENTITY_CONFLICT", f"Инвентарный номер «{new_inv}» уже занят другим животным. Слияние карточек запрещено.")
+
         now = datetime.now(timezone.utc).isoformat()
         for field, value in cleaned.items():
             db.execute("""INSERT INTO animal_field_corrections
@@ -706,8 +828,16 @@ def correct_animal_fields(animal_id: str, payload: dict = Body(...),
                 ON CONFLICT(animal_id,field) DO UPDATE SET value=excluded.value,
                 updated_at=excluded.updated_at,updated_by=excluded.updated_by,note=excluded.note""",
                 (animal_id, field, value, now, user["username"], note))
+            if field == "inventory_number" and value:
+                db.execute("INSERT OR IGNORE INTO animal_identifiers (animal_id, id_type, value, import_id) VALUES (?, 'inventory', ?, ?)", (animal_id, value, iid))
+                # A display correction never confirms event identity or rewrites a source snapshot.
         _audit(db, user, "correct_passport_fields", "animal", animal_id,
                {"before": {f: before.get(f) for f in cleaned}, "after": cleaned, "note": note})
+        after = _snapshot_for_import(db, animal_id, iid)
+        if not json.loads(after.get('conflicts_json') or '{}'):
+            db.execute('''UPDATE problems SET resolved_at=?,resolved_by=?,resolution_note=?
+                WHERE animal_id=? AND import_id=? AND code='CONTRADICTING_REGISTRY_DATA' AND resolved_at IS NULL''',
+                (now,user['username'],note,animal_id,iid))
     return {"animalId": animal_id, "fields": cleaned, "updatedAt": now, "updatedBy": user["username"]}
 
 
@@ -1499,6 +1629,7 @@ def milk_restriction_list(
     with connect() as db:
         iid = import_id or _current_import_id(db)
         patients = _herd_items(db,iid,moment.date().isoformat(),search) if iid else []
+        patients = [a for a in patients if sex_category(a.get('sex')) != 'male']
         if not include_exited:
             patients = [a for a in patients if a['statusCategory']!='exited']
         if group is not None:
@@ -1587,6 +1718,37 @@ def animal_milk_restrictions(animal_id: str, at: str | None = Query(None), impor
 
 
 # ---------------------------------------------------------------------------
+@app.get('/api/animals/{animal_id}/lactations')
+def animal_lactations(animal_id: str, import_id: str | None = Query(None), as_of: str | None = Query(None),
+                      period_id: str | None = Query(None), limit: int = Query(30,ge=1,le=200),
+                      offset: int = Query(0,ge=0), user: dict = Depends(require_read)):
+    from lactations import summarize
+    cutoff = _cutoff(as_of)
+    with connect() as db:
+        if import_id is None: animal_id = canonical_id(db,animal_id)
+        iid = import_id or _current_import_id(db)
+        snapshot = _snapshot_for_import(db,animal_id,iid,as_of=cutoff) if iid else None
+        if snapshot is None: _error(404,'ANIMAL_NOT_FOUND','Животное отсутствует в выбранном реестре')
+        events = db.execute('''SELECT * FROM events WHERE animal_id=? AND (import_id=? OR source='manual')
+            AND type IN ('calving','milk_test') AND record_status='active' AND resolution_status='resolved' ''',(animal_id,iid)).fetchall()
+        result = summarize(events,cutoff)
+        periods = result['periods']
+        chosen = period_id or (periods[0]['id'] if periods else 'unassigned')
+        selected = next((p for p in periods if p['id']==chosen),None)
+        if chosen!='unassigned' and selected is None:
+            _error(422,'INVALID_LACTATION_PERIOD','Период отсутствует в выбранном срезе; обновите выбор')
+        tests = result['unassigned'] if chosen=='unassigned' else selected['tests']
+        return {'animalId':animal_id,'importId':iid,'asOfDate':cutoff,'selectedPeriodId':chosen,
+            'applicability':'not_applicable' if sex_category(snapshot.get('sex'))=='male' else 'unknown' if sex_category(snapshot.get('sex'))=='unknown' else 'applicable',
+            'periods':[{**{k:v for k,v in p.items() if k not in ('tests','calvingEvents')},
+                'calvingEvents':[_format_event(e,db) for e in p['calvingEvents']]} for p in periods],
+            'items':[{**item,'event':_format_event(item['event'],db)} for item in tests[offset:offset+limit]],
+            'total':len(tests),'limit':limit,'offset':offset,
+            'testCount':result['testCount'],'assignedCount':result['assignedCount'],'unassignedCount':result['unassignedCount'],
+            'undatedCalvingCount':len(result['undatedCalvings']),
+            'unassignedReasons':{reason:sum(t['reason']==reason for t in result['unassigned']) for reason in {t['reason'] for t in result['unassigned']}}}
+
+
 # Static file serving + SPA fallback (production mode only)
 # Activated when the frontend build exists at ../frontend/dist
 # In dev, run the Vite dev server separately on :5173

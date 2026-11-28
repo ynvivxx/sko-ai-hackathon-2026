@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Droplets, TriangleAlert } from 'lucide-react'
+import { Droplets } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { getAnimalMilkRestrictions, getEventHistory, type MilkTreatment } from '../lib/api'
 import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN, MILK_REASONS, MILK_STATUSES } from '../lib/milkRestrictions'
@@ -8,6 +8,8 @@ import { dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation
 import ManualEventDialog from './ManualEventDialog'
 import MilkReviewDialog from './MilkReviewDialog'
 import MilkStatusBadge from './MilkStatusBadge'
+import DataNotice from './DataNotice'
+import { milkGuidance } from '../lib/dataGuidance'
 
 function ManualMilkReview({ eventId, animal, onClose, onSaved }: {
   eventId: number
@@ -44,11 +46,11 @@ function TreatmentRestriction({ treatment, onSource, onReview }: {
       <div><dt>Автор подтверждения</dt><dd>{treatment.basis ? treatment.confirmedBy || NOT_SPECIFIED : NOT_SPECIFIED}</dd></div>
       <div className="milk-treatment-basis"><dt>Основание</dt><dd>{treatment.basis || NOT_SPECIFIED}</dd></div>
     </dl>
-    <div className="milk-treatment-actions">
+    <DataNotice guidance={milkGuidance(treatment.status)}>
       {onReview && <button type="button" className="btn-secondary" onClick={() => onReview(treatment)}>Уточнить ограничение</button>}
       {treatment.source.sourceRowId != null && <button className="text-action" type="button"
         onClick={() => onSource(String(treatment.source.sourceRowId))}>Исходная запись</button>}
-    </div>
+    </DataNotice>
   </article>
 }
 
@@ -82,8 +84,8 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, onSou
     {data && <div className="passport-milk-body">
       <div className="milk-summary"><p><strong>{data.until ? 'Срок до ' + formatMilkTime(data.until) : MILK_END_UNKNOWN}</strong></p>
         <p>По состоянию на {formatMilkTime(data.at)}</p></div>
-      {data.hasUncertainty && <div className="milk-warning" role="note"><TriangleAlert size={18} aria-hidden="true" />
-        <p>Есть неуточнённые лечения. Их необходимо проверить отдельно.</p></div>}
+      {data.hasUncertainty && data.status === 'restricted' && <DataNotice guidance={{...milkGuidance('needs_review'),title:'Кроме действующего ограничения есть неуточнённые лечения',meaning:'Окончание известного срока не подтверждает завершение остальных ограничений. Проверьте каждую запись отдельно.'}} />}
+      {!primary && <DataNotice guidance={milkGuidance(data.status)} />}
       {notice && <p className="manual-event-notice" role="status">{notice}</p>}
       {primary ? <TreatmentRestriction treatment={primary} onSource={onSource} onReview={onReview} />
         : <p className="text-sm text-text-muted">Записей лечения на эту дату нет.</p>}

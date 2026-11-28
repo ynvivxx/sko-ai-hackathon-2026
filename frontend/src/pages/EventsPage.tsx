@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
-import { eventTypesForRole } from '../lib/roles'
+import { eventTypesForRole, eventTypesForAnimal, sexCategory } from '../lib/roles'
 import { getAnimal, getAnimalEvents, createEvent, ApiError, NetworkError, type AnimalListItem } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
 import { EVENT_LABELS } from '../lib/presentation'
@@ -16,8 +16,8 @@ export default function EventsPage() {
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const animalId = params.get('animalId')
-  const allowed = eventTypesForRole(user?.role)
-  const [type, setType] = useState(allowed[0] ?? 'movement')
+  const roleTypes = eventTypesForRole(user?.role)
+  const [type, setType] = useState(roleTypes[0] ?? 'movement')
   const [date, setDate] = useState(today())
   const [values, setValues] = useState<Record<string, string>>({})
   const [message, setMessage] = useState('')
@@ -25,6 +25,8 @@ export default function EventsPage() {
   const submitting = useRef(false)
   const passportQuery = useQuery({ queryKey: ['animal', animalId], queryFn: () => getAnimal(animalId!), enabled: !!animalId })
   const passport = passportQuery.data
+  const allowed = eventTypesForAnimal(user?.role, passport?.identity.sex)
+  const activeType = allowed.includes(type) ? type : allowed[0] ?? ''
   const selected: AnimalListItem | null = passport ? { id: passport.id, inventoryNumber: passport.identity.inventoryNumber, inj: passport.identity.inj, name: passport.identity.name, sex: passport.identity.sex, statusCategory: passport.computedState.statusCategory as AnimalListItem['statusCategory'], status: passport.computedState.status, currentGroup: passport.computedState.currentGroup, missing: passport.completeness.missing } : null
   const history = useQuery({ queryKey: ['animal-events', animalId, 'recent'], queryFn: () => getAnimalEvents(animalId!, { limit: 50, newest_first: true }), enabled: !!animalId })
   const mutation = useMutation({
@@ -32,12 +34,12 @@ export default function EventsPage() {
       if (!animalId) throw new Error('Выберите животное')
       if (!date || date > today()) throw new Error('Укажите дату события не в будущем')
       const data: Record<string, unknown> = {}
-      for (const field of EVENT_FIELDS[type]) {
+      for (const field of (EVENT_FIELDS[activeType] ?? [])) {
         const value = (values[field.key] ?? '').trim()
         if (field.required && !value) throw new Error(`Заполните поле «${field.label}»`)
         if (value) data[field.key] = field.type === 'number' ? Number(value) : value
       }
-      const payload = { animalId, type, date, ...data }
+      const payload = { animalId, type: activeType, date, ...data }
       operation.current = pendingEventOperation(sessionStorage, user!.id, operation.current, payload)
       return createEvent(payload, operation.current.key)
     },
@@ -51,11 +53,12 @@ export default function EventsPage() {
         <div><span className="label">Животное</span><AnimalSelector selected={selected} onSelect={animal => { setMessage(''); mutation.reset(); setValues({}); setParams(animal ? { animalId: animal.id } : {}) }} /></div>
         {passportQuery.isLoading && <p className="text-text-muted">Загрузка животного…</p>}
         {passportQuery.error && <p role="alert" className="text-err-text">Не удалось открыть животное: {passportQuery.error.message}</p>}
+        {sexCategory(passport?.identity.sex) === 'male' && <p className="text-sm text-text-secondary">Выбран самец: дойка, осеменение и отёл недоступны. Ошибочные записи из Excel разбираются через «Качество данных».</p>}
         {selected && <div className="text-xs text-text-secondary">Текущая группа: {selected.currentGroup || 'не указана'}. <Link className="text-primary underline" to={`/animals?animalId=${selected.id}`}>Открыть паспорт</Link></div>}
-        {!allowed.length ? <p className="text-text-secondary">Ваша роль предусматривает просмотр. Для внесения события войдите под ролью ответственного специалиста.</p> : <form className="space-y-4" onSubmit={event => { event.preventDefault(); setMessage(''); if (!submitting.current) { submitting.current = true; mutation.mutate() } }}>
-          <label className="block"><span className="label">Что произошло</span><select className="select" value={type} onChange={e => { setType(e.target.value); setValues({}); setMessage(''); mutation.reset() }}>{allowed.map(key => <option key={key} value={key}>{EVENT_LABELS[key]}</option>)}</select></label>
+        {!allowed.length ? <p className="text-text-secondary">Для выбранного животного у вашей роли нет доступных типов событий. Откройте паспорт или обратитесь к ответственному специалисту.</p> : <form className="space-y-4" onSubmit={event => { event.preventDefault(); setMessage(''); if (!submitting.current) { submitting.current = true; mutation.mutate() } }}>
+          <label className="block"><span className="label">Что произошло</span><select className="select" value={activeType} onChange={e => { setType(e.target.value); setValues({}); setMessage(''); mutation.reset() }}>{allowed.map(key => <option key={key} value={key}>{EVENT_LABELS[key]}</option>)}</select></label>
           <label className="block"><span className="label">Дата события *</span><input className="input" required type="date" value={date} max={today()} onChange={e => setDate(e.target.value)} /></label>
-          {EVENT_FIELDS[type].map(field => <label className="block" key={field.key}><span className="label">{field.label}{field.required ? ' *' : ''}</span><input className="input" required={field.required} type={field.type ?? 'text'} min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? eventFieldStep(field.key) : undefined} value={values[field.key] ?? ''} placeholder={field.key === 'from_group' ? selected?.currentGroup ?? '' : ''} onChange={e => setValues(v => ({ ...v, [field.key]: e.target.value }))} /></label>)}
+          {(EVENT_FIELDS[activeType] ?? []).map(field => <label className="block" key={field.key}><span className="label">{field.label}{field.required ? ' *' : ''}</span><input className="input" required={field.required} type={field.type ?? 'text'} min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? eventFieldStep(field.key) : undefined} value={values[field.key] ?? ''} placeholder={field.key === 'from_group' ? selected?.currentGroup ?? '' : ''} onChange={e => setValues(v => ({ ...v, [field.key]: e.target.value }))} /></label>)}
           {mutation.error && <p role="alert" className="text-err-text bg-err-bg border border-err-border rounded p-3">{mutation.error.message}{(mutation.error instanceof NetworkError || (mutation.error instanceof ApiError && mutation.error.status >= 500)) && <span className="block mt-2">Результат отправки не подтверждён. Повторите отправку без изменения полей — второе событие не создастся.</span>}</p>}
           {message && <p role="status" className="text-ok-text bg-ok-bg border border-ok-border rounded p-3">{message}</p>}
           <button className="btn-primary" disabled={!selected || mutation.isPending}>{mutation.isPending ? 'Сохранение…' : 'Сохранить событие'}</button>

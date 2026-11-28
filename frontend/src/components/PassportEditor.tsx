@@ -1,8 +1,10 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { correctFields, type AnimalPassport } from '../lib/api'
+import { ApiError, correctFields, type AnimalPassport } from '../lib/api'
 
 const FIELDS = [
+  ['inventory_number', 'Инвентарный номер', 'inventoryNumber'],
+  ['sex', 'Пол (самец/самка; пусто — не подтверждён)', 'sex'],
   ['name', 'Кличка', 'name'], ['breed', 'Порода', 'breed'], ['birth_date', 'Дата рождения', 'birthDate'],
   ['mother', 'Мать (номер или исходное обозначение)', 'mother'], ['father', 'Отец (код или исходное обозначение)', 'father'],
   ['current_group', 'Группа на текущую дату', 'currentGroup'],
@@ -15,7 +17,7 @@ export default function PassportEditor({ passport, onClose }: { passport: Animal
   const [note, setNote] = useState('')
   const changes = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value.trim() !== initial[key]))
   const mutation = useMutation({
-    mutationFn: () => correctFields(passport.id, changes, note),
+    mutationFn: () => correctFields(passport.id, changes, note, passport.fieldVersion),
     onSuccess: async () => { await qc.invalidateQueries(); onClose() },
   })
   return <div className="panel p-4 space-y-3">
@@ -25,6 +27,7 @@ export default function PassportEditor({ passport, onClose }: { passport: Animal
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">{FIELDS.map(([key, label]) => <label className="block" key={key}><span className="label">{label}</span><input className="input" type={key === 'birth_date' ? 'date' : 'text'} value={fields[key]} onChange={e => setFields(f => ({ ...f, [key]: e.target.value }))} /></label>)}</div>
       <label className="block"><span className="label">Основание исправления *</span><input className="input" required value={note} onChange={e => setNote(e.target.value)} placeholder="Например: сверено с журналом зоотехника" /></label>
       {mutation.error && <p role="alert" className="text-err-text">{mutation.error.message}</p>}
+      {mutation.error instanceof ApiError && mutation.error.code === 'PASSPORT_VERSION_CONFLICT' && <button type="button" className="btn-secondary" onClick={async () => { await qc.invalidateQueries({queryKey:['animal']}); onClose() }}>Перечитать паспорт и закрыть старую форму</button>}
       <button className="btn-primary" disabled={mutation.isPending || !note.trim() || !Object.keys(changes).length}>{mutation.isPending ? 'Сохранение…' : 'Сохранить исправления'}</button>
     </form>
   </div>

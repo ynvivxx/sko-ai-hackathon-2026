@@ -454,7 +454,7 @@ def _():
 # ---------------------------------------------------------------------------
 # 5. Blank rows don't create animals/events
 # ---------------------------------------------------------------------------
-@test("Blank rows skipped — no animals/events created")
+@test("Blank rows skipped — no extra animals/events created")
 def _():
     if not HAS_OPENPYXL:
         return  # skip if openpyxl not available (shouldn't happen)
@@ -463,6 +463,8 @@ def _():
             ["Инв. №", "ИНЖ", "Кличка", "Пол", "Порода", "Дата рождения",
              "Мать", "Отец", "Происхождение", "Номер страны происхождения",
              "Дата поступления", "Группа", "Статус", "Примечание"],
+            ["101", "KZT101", "Зорька", "Тёлка", "Голштинская", "2022-01-01",
+             None, None, None, None, "2022-01-01", "Группа 1", "в стаде", None],
             [None, None, None, None, None, None, None, None, None, None, None, None, None, None],
             ["", "", "", "", "", "", "", "", "", "", "", "", "", ""],
         ],
@@ -479,7 +481,39 @@ def _():
             "SELECT COUNT(*) FROM animal_snapshots WHERE import_id=?", (imp_id,)
         ).fetchone()[0]
         conn.close()
-        assert count == 0, f"Expected 0 animals from blank rows, got {count}"
+        assert count == 1, f"Expected 1 animal from valid row (blank rows skipped), got {count}"
+    finally:
+        db.DB_PATH = orig
+        _db_module.DB_PATH = orig
+
+
+@test("Registry with only blank rows is rejected for active registry protection")
+def _():
+    if not HAS_OPENPYXL:
+        return
+    path = _make_workbook({
+        "Реестр": [
+            ["Инв. №", "ИНЖ", "Кличка", "Пол", "Порода", "Дата рождения",
+             "Мать", "Отец", "Происхождение", "Номер страны происхождения",
+             "Дата поступления", "Группа", "Статус", "Примечание"],
+            [None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            ["", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+        ],
+    })
+    db_path = _fresh_db()
+    orig = db.DB_PATH
+    db.DB_PATH = db_path
+    _db_module.DB_PATH = db_path
+    try:
+        try:
+            import_workbook(path, db_path)
+            assert False, "Expected ValueError for empty registry"
+        except ValueError as exc:
+            assert "не содержит ни одной строки с данными" in str(exc)
+        conn = db.connect(db_path)
+        row = conn.execute("SELECT status FROM imports").fetchone()
+        conn.close()
+        assert row is not None and row[0] == "failed", f"Expected failed import status, got {row}"
     finally:
         db.DB_PATH = orig
         _db_module.DB_PATH = orig

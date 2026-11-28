@@ -310,9 +310,18 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
 """
 
 
+class ClosingConnection(sqlite3.Connection):
+    """SQLite connection that automatically closes when exiting a `with` context."""
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     """Return a connection with WAL mode, FK enforcement, and Row factory."""
-    conn = sqlite3.connect(str(path or DB_PATH))
+    conn = sqlite3.connect(str(path or DB_PATH), factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")

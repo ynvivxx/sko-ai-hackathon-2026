@@ -502,6 +502,77 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                 f"Передайте allow_partial=True для разрешения частичного импорта."
             )
 
+        # ── Validate Реестр content (before mutating any animal data) ──────────
+        # An XLSX with all required sheets but an empty/headerless registry must
+        # not replace the active dataset. This check runs before any INSERT so
+        # a failure leaves the previous completed import intact.
+        REGISTRY_REQUIRED_HEADERS = {"Инв. №", "ИНЖ"}  # at least one must be present
+        if not missing_sheets or "Реестр" not in missing_sheets:
+            # Sheet is present — inspect it
+            reg_ws = wb["Реестр"]
+            reg_rows_iter = reg_ws.iter_rows(values_only=True)
+            raw_reg_headers = next(reg_rows_iter, None)
+            reg_headers = {text(h) for h in (raw_reg_headers or [])} - {None}
+            if not reg_headers:
+                # Completely empty sheet — no header row at all
+                db.execute(
+                    "INSERT INTO imports "
+                    "(id, file_name, file_hash, status, importer_ver, imported_at, counts_json, problems_json) "
+                    "VALUES (?, ?, ?, 'failed', ?, ?, '{}', ?)",
+                    (import_id, path.name, file_hash, IMPORTER_VERSION, imported_at,
+                     json.dumps({"Реестр": "EMPTY_REGISTRY"}, ensure_ascii=False)),
+                )
+                db.execute("COMMIT")
+                reg_rows_iter.close()
+                wb.close()
+                raise ValueError(
+                    "Лист «Реестр» не содержит строки заголовков. "
+                    "Импорт отклонён для защиты действующего реестра."
+                )
+            if not (REGISTRY_REQUIRED_HEADERS & reg_headers):
+                # Headers present but none of the required identity columns
+                db.execute(
+                    "INSERT INTO imports "
+                    "(id, file_name, file_hash, status, importer_ver, imported_at, counts_json, problems_json) "
+                    "VALUES (?, ?, ?, 'failed', ?, ?, '{}', ?)",
+                    (import_id, path.name, file_hash, IMPORTER_VERSION, imported_at,
+                     json.dumps({"Реестр": "INVALID_REGISTRY_HEADERS"}, ensure_ascii=False)),
+                )
+                db.execute("COMMIT")
+                reg_rows_iter.close()
+                wb.close()
+                raise ValueError(
+                    f"Лист «Реестр» не содержит обязательных столбцов «Инв. №» или «ИНЖ». "
+                    f"Найдены столбцы: {', '.join(sorted(reg_headers))}. "
+                    "Импорт отклонён для защиты действующего реестра."
+                )
+            # Check that at least one non-blank data row exists
+            has_data_row = False
+            for reg_row_values in reg_rows_iter:
+                reg_row_dict = dict(zip([text(h) for h in raw_reg_headers], reg_row_values))
+                if not _is_blank_row(reg_row_dict):
+                    has_data_row = True
+                    break
+            reg_rows_iter.close()
+            if not has_data_row:
+                db.execute(
+                    "INSERT INTO imports "
+                    "(id, file_name, file_hash, status, importer_ver, imported_at, counts_json, problems_json) "
+                    "VALUES (?, ?, ?, 'failed', ?, ?, '{}', ?)",
+                    (import_id, path.name, file_hash, IMPORTER_VERSION, imported_at,
+                     json.dumps({"Реестр": "EMPTY_REGISTRY"}, ensure_ascii=False)),
+                )
+                db.execute("COMMIT")
+                reg_rows_iter.close()
+                wb.close()
+                raise ValueError(
+                    "Лист «Реестр» не содержит ни одной строки с данными (только заголовки или пустые строки). "
+                    "Импорт отклонён для защиты действующего реестра."
+                )
+            # Reopen workbook to reset iteration (read_only workbooks don't rewind)
+            wb.close()
+            wb = load_workbook(str(path), read_only=True, data_only=True)
+
         status_initial = "partial" if missing_sheets else "processing"
         db.execute(
             "INSERT INTO imports "

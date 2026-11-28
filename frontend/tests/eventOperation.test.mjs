@@ -180,3 +180,25 @@ test('milk restriction requests encode timezone offsets and send both imported r
   assert.equal(calls[2][1].method, 'POST')
   assert.deepEqual(JSON.parse(calls[2][1].body), facts)
 })
+
+
+test('animal actions respect sex and role without assuming unknown sex is female', async () => {
+  const { eventTypesForAnimal, sexCategory } = await sourceModule('../src/lib/roles.ts')
+  assert.deepEqual(eventTypesForAnimal('operator', 'бычок'), [])
+  assert.equal(eventTypesForAnimal('zootechnician', 'бык').includes('calving'), false)
+  assert.equal(eventTypesForAnimal('zootechnician', 'корова').includes('calving'), true)
+  assert.equal(sexCategory(null), 'unknown')
+  assert.deepEqual(eventTypesForAnimal('manager', 'корова'), [])
+})
+
+
+test('lactation request preserves period, cutoff, import scope and server pagination', async t => {
+  const calls=[]
+  t.mock.method(globalThis,'fetch',async (url,options)=>{calls.push([new URL(url),options]);return new Response('{}',{status:200})})
+  await api.getLactations('animal-1',{import_id:'case',as_of:'2023-02-01',period_id:'2023-01-01',limit:30,offset:30})
+  assert.equal(calls[0][0].pathname,'/api/animals/animal-1/lactations')
+  assert.equal(calls[0][0].searchParams.get('period_id'),'2023-01-01')
+  assert.equal(calls[0][0].searchParams.get('as_of'),'2023-02-01')
+  assert.equal(calls[0][0].searchParams.get('import_id'),'case')
+  assert.equal(calls[0][0].searchParams.get('offset'),'30')
+})

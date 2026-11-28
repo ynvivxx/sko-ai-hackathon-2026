@@ -20,6 +20,13 @@ const roleLabels: Record<string, string> = {
   manager: 'Руководитель',
 }
 
+const roleGuidance: Record<string, string> = {
+  operator: 'Оператор: проверьте ограничения по молоку перед работой; записи доек добавляйте в «Событиях». Уточнение лечения выполняет ветврач.',
+  veterinarian: 'Ветврач: найдите животное в «Паспортах», откройте «Здоровье» и уточните лечение и ограничения. Исправление идентификации выполняет зоотехник.',
+  zootechnician: 'Зоотехник: в паспорте можно уточнить сведения и источники. Перемещения и воспроизводство записывайте событиями; неоднозначные привязки разбирайте в «Качестве данных».',
+  manager: 'Руководитель: показатели обзора открывают списки животных на ту же дату. В паспорте доступны история и основания; внесение данных выполняют ответственные специалисты.',
+}
+
 export function Brand() {
   return <span className="brand">
     <span className="brand-mark"><Tag size={22} aria-hidden="true" /></span>
@@ -55,7 +62,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </div>
         {canAddEvent && pathname !== '/events' && pathname !== '/animals' && <Link to="/events" className="btn-secondary top-action" onClick={() => setMenuOpen(false)}><Plus size={17} aria-hidden="true" /><span>Добавить событие</span></Link>}
       </header>
-      <main id="main-content" className="app-content" tabIndex={-1}>{children}</main>
+      <main id="main-content" className="app-content" tabIndex={-1}>{pathname === '/' && <p className="panel p-3 mb-4 text-sm text-text-secondary">{roleGuidance[user?.role ?? '']}</p>}{children}</main>
     </div>
   </div>
 }

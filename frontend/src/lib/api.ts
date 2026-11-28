@@ -1,8 +1,12 @@
 import { getToken, clearToken } from './auth';
 
 // In production (single origin), API calls are relative ('').
-// In development, VITE_API_URL can be set explicitly to 'http://127.0.0.1:8000'.
-const BASE = import.meta.env.VITE_API_URL !== undefined ? import.meta.env.VITE_API_URL : '';
+// In development, Vite dev proxy routes /api to the backend.
+// In production build, if VITE_API_URL points to localhost/127.0.0.1, it is ignored
+// to prevent breaking client requests on remote devices.
+const rawBase = (import.meta.env?.VITE_API_URL ?? '').trim();
+const isLocalhost = rawBase.includes('localhost') || rawBase.includes('127.0.0.1');
+const BASE = (import.meta.env?.PROD && isLocalhost) ? '' : rawBase;
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code?: string) {
@@ -182,6 +186,9 @@ export function getAnimals(params: {
 
 export interface AnimalPassport {
   id: string;
+  fieldVersion: string;
+  registrySources?: Array<{id:number;sheet:string;row:number}>;
+  parentReferences?: Record<'mother' | 'father', { raw: string | null; display: string | null; status: string; candidateCount: number; confirmed: boolean; candidates: Array<{id:string;label:string;kind:string}> }>;
   identity: {
     inventoryNumber: string | null;
     inj: string | null;
@@ -248,6 +255,25 @@ export interface EventItem {
 export interface EventListResponse {
   items: EventItem[];
   total: number;
+}
+
+export interface LactationPeriod {
+  id: string; number: number | null; startDate: string; nextCalvingDate: string | null;
+  testCount: number; validMeasurementCount: number; averageMilkKg: number | null; maxMilkKg: number | null;
+  firstTestDate: string | null; lastTestDate: string | null; excludedMetricCount: number;
+  warnings: string[]; calvingEvents: EventItem[];
+}
+export interface LactationResponse {
+  animalId: string; importId: string; asOfDate: string; selectedPeriodId: string;
+  periods: LactationPeriod[];
+  items: Array<{event: EventItem; milkKg: number | null; metricStatus: string; recordedDim: number | null; calculatedDim: number | null; reason: string | null; associationMethod?: string}>;
+  total: number; limit: number; offset: number; testCount: number; assignedCount: number; unassignedCount: number;
+  undatedCalvingCount: number; unassignedReasons: Record<string,number>; applicability: string;
+}
+export function getLactations(id: string, params: {import_id?:string;as_of?:string;period_id?:string;limit:number;offset:number}): Promise<LactationResponse> {
+  const q=new URLSearchParams()
+  for (const [key,value] of Object.entries(params)) if (value!==undefined) q.set(key,String(value))
+  return request('/api/animals/'+encodeURIComponent(id)+'/lactations?'+q)
 }
 
 export function getAnimalEvents(
@@ -469,6 +495,6 @@ export function getSourceRow(id: string): Promise<SourceRow> {
   return request(`/api/source-rows/${id}`);
 }
 
-export function correctFields(id: string, fields: Record<string, string | null>, note: string): Promise<unknown> {
-  return request(`/api/animals/${id}/fields`, { method: 'PATCH', body: JSON.stringify({ fields, note }) });
+export function correctFields(id: string, fields: Record<string, string | null>, note: string, fieldVersion: string): Promise<unknown> {
+  return request(`/api/animals/${id}/fields`, { method: 'PATCH', body: JSON.stringify({ fields, note, fieldVersion }) });
 }

@@ -398,3 +398,16 @@
   .milk-treatment-facts, .milk-time-fields > div { grid-template-columns: 1fr; }
   .milk-filters .registry-search .btn-secondary { padding-inline: .45rem; }
 }
+
+/* Data explanations: same structure, severity and responsible specialist. */
+.data-notice { display:flex; gap:.5rem; align-items:flex-start; margin:.65rem .85rem; padding:.65rem .75rem; border:1px solid var(--line); border-radius:.6rem; font-size:.84rem; line-height:1.5; overflow-wrap:anywhere; }
+.data-notice > svg { flex:0 0 auto; margin-top:.15rem; }
+.data-notice > div { min-width:0; flex:1; }
+.data-notice strong { font-weight:600; }
+.data-notice p { margin:.2rem 0; }
+.data-notice summary { cursor:pointer; font-weight:500; margin-top:.3rem; }
+.data-notice--info { background:#f4f7f2; color:var(--quiet); }
+.data-notice--review { background:#fff7e6; border-color:#ead9b5; color:#76520b; }
+.data-notice--error { background:#fff1f0; border-color:#efc3bf; color:#8c3027; }
+.data-notice-actions { display:flex; flex-wrap:wrap; gap:.35rem .8rem; margin-top:.4rem; }
+.event-check .data-notice { margin:.4rem 0; }

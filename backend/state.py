@@ -41,6 +41,26 @@ def compute_animal_state(
 
     # 1. Base values from registry snapshot if present
     base_snapshot = corrected_snapshot(db, animal_id, base_snapshot, as_of=cutoff_date, correction_rows=correction_rows)
+
+    # Exclude animals whose confirmed birth date is strictly after the cutoff.
+    # An animal cannot be in the herd before it was born.
+    birth_date = base_snapshot.get("birth_date") if base_snapshot else None
+    if birth_date and birth_date > cutoff_date:
+        return {
+            "status": "Не родилась",
+            "statusCategory": "unknown",
+            "currentGroup": None,
+            "asOfDate": cutoff_date,
+            "lastMovement": None,
+            "exitDetails": None,
+            "undatedEventsCount": 0,
+            "futureEventsCount": 0,
+            "contradictions": [
+                f"Дата рождения ({birth_date}) позже даты среза ({cutoff_date}): "
+                "животное не могло находиться в стаде на указанную дату."
+            ],
+            "excludedByBirthDate": True,
+        }
     base_group = base_snapshot.get("current_group") if base_snapshot else "Не указана"
     raw_status = base_snapshot.get("status") if base_snapshot else "Не указан"
     base_category = classify_status(raw_status)

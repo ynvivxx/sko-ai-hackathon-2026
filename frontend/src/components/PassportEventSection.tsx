@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import DataNotice from './DataNotice'
+import { problemGuidance } from '../lib/dataGuidance'
 import { useQuery } from '@tanstack/react-query'
 import { FileSpreadsheet, History, TriangleAlert } from 'lucide-react'
 import { getAnimalEvents, type EventItem } from '../lib/api'
@@ -42,11 +44,11 @@ function EventProvenance({ event, onSource, role, onAction }: {
     </div>}
     {issues.length > 0 && <details className="event-check">
       <summary><TriangleAlert size={14} aria-hidden="true" />Проверить показатели ({issues.length})</summary>
-      <ul>{issues.map((issue, index) => <li key={index}>{issue.field}: {String(issue.rawValue ?? NOT_SPECIFIED)}{issue.message && ' · ' + issue.message}</li>)}</ul>
+      <DataNotice guidance={problemGuidance('INVALID_NUMBER')} /><ul>{issues.map((issue, index) => <li key={index}>{issue.field}: {String(issue.rawValue ?? NOT_SPECIFIED)}{issue.message && ' · ' + issue.message}</li>)}</ul>
     </details>}
     {recordWarnings.length > 0 && <details className="event-check">
       <summary><TriangleAlert size={14} aria-hidden="true" />Предупреждения о записи</summary>
-      <ul>{recordWarnings.map(warning => <li key={warning.code}>{warning.message}</li>)}</ul>
+      {recordWarnings.map(warning => <DataNotice key={warning.code} guidance={{title:warning.message,meaning:'Этот факт сохранён с предупреждением: порядок или полноту истории нельзя подтвердить автоматически.',next:manual ? 'Сверьте даты и историю животного. Ошибочное ручное событие можно исправить или отменить через действия записи; при отсутствии прав обратитесь к ответственному специалисту.' : 'Откройте исходную запись и сверьте её с историей животного. Исправление первоисточника выполняется с повторным импортом.',owner:['treatment','vet_activity'].includes(event.type) ? 'Ветврач' : event.type === 'milk_test' ? 'Оператор или зоотехник' : 'Зоотехник',level:'review'}} />)}
     </details>}
     {manual && <div className="manual-event-actions">
       {canChangeEvent(role, event) && <>
@@ -58,7 +60,7 @@ function EventProvenance({ event, onSource, role, onAction }: {
   </div>
 }
 
-function EventsTable({ items, milk, label, onSource, role, onAction }: {
+export function EventsTable({ items, milk, label, onSource, role, onAction }: {
   items: EventItem[]
   milk: boolean
   label: string
