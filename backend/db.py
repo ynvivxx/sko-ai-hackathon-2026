@@ -3,10 +3,16 @@ db.py — database connection and schema initialisation for BoviD.
 
 Schema version: 2
 """
+import os
 import sqlite3
 from pathlib import Path
+import env_loader  # Automatically loads .env if present
 
-DB_PATH = Path(__file__).with_name("bovid.db")
+# DB_PATH can be overridden by the BOVID_DB environment variable.
+# Example: set BOVID_DB=C:\data\bovid.db  (Windows)
+#          export BOVID_DB=/var/lib/bovid/bovid.db  (Linux)
+_env_db = os.environ.get("BOVID_DB")
+DB_PATH: Path = Path(_env_db) if _env_db else Path(__file__).with_name("bovid.db")
 
 # ---------------------------------------------------------------------------
 # Schema — created with IF NOT EXISTS so reruns are idempotent.
@@ -512,20 +518,40 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mera_import ON manual_event_resolution_applications(target_import_id)")
 
     # 7. Seed default users if the users table is empty
-    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-        import hashlib, uuid as _uuid
-        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+    # Set BOVID_SEED_USERS=0 to disable automatic demo user creation in production
+    # If BOVID_SEED_USERS=0 and demo users exist, optionally wipe them or leave manual users
+    seed_users = os.environ.get("BOVID_SEED_USERS", "1").strip().lower() not in ("0", "false", "no")
+    if seed_users:
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            import hashlib, uuid as _uuid
+            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
 
-        def _hash(pw: str) -> str:
-            return hashlib.sha256(pw.encode()).hexdigest()
+            def _hash(pw: str) -> str:
+                return hashlib.sha256(pw.encode()).hexdigest()
 
-        defaults = [
-            (_uuid.uuid4().hex, "operator",      _hash("operator123"),      "operator",      now),
-            (_uuid.uuid4().hex, "zootechnician", _hash("zootech123"),       "zootechnician", now),
-            (_uuid.uuid4().hex, "veterinarian",  _hash("vet123"),           "veterinarian",  now),
-            (_uuid.uuid4().hex, "manager",        _hash("manager123"),       "manager",       now),
-        ]
-        conn.executemany(
-            "INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)",
-            defaults,
-        )
+            defaults = [
+                (_uuid.uuid4().hex, "operator",      _hash("operator123"),      "operator",      now),
+                (_uuid.uuid4().hex, "zootechnician", _hash("zootech123"),       "zootechnician", now),
+                (_uuid.uuid4().hex, "veterinarian",  _hash("vet123"),           "veterinarian",  now),
+                (_uuid.uuid4().hex, "manager",        _hash("manager123"),       "manager",       now),
+            ]
+            conn.executemany(
+                "INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)",
+                defaults,
+            )
+    else:
+        # In strict non-seed mode (e.g. production deploy), remove known default demo accounts
+        # if they still have the default demo credentials so they never grant unauthorized access.
+        import hashlib
+        demo_logins = ("operator", "zootechnician", "veterinarian", "manager")
+        for u in demo_logins:
+            row = conn.execute("SELECT id, password_hash FROM users WHERE username=?", (u,)).fetchone()
+            if row:
+                uid, pw_hash = row[0], row[1]
+                default_pw = {"operator": "operator123", "zootechnician": "zootech123",
+                              "veterinarian": "vet123", "manager": "manager123"}[u]
+                if pw_hash == hashlib.sha256(default_pw.encode()).hexdigest():
+                    # Revoke active tokens and delete idempotency records for demo user
+                    conn.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))
+                    conn.execute("DELETE FROM idempotency_results WHERE user_id=?", (uid,))
+                    conn.execute("DELETE FROM users WHERE id=?", (uid,))

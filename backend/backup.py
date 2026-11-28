@@ -6,12 +6,15 @@ snapshot of the active database even under concurrent WAL writes.
 """
 
 import argparse
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_DB_PATH = Path(__file__).with_name("bovid.db")
+# Respect BOVID_DB environment variable (same as db.py and main.py)
+_env_db = os.environ.get("BOVID_DB")
+DEFAULT_DB_PATH = Path(_env_db) if _env_db else Path(__file__).with_name("bovid.db")
 
 
 def backup_database(src_path: Path, dst_path: Path, pages: int = 100) -> None:

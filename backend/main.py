@@ -50,6 +50,23 @@ from state import compute_animal_state
 from passport_fields import corrected_snapshot, FIELDS as CORRECTION_FIELDS
 from legacy_identity import canonical_id
 import db as database_module
+import os
+import env_loader  # Automatically loads .env if present
+
+# ---------------------------------------------------------------------------
+# DB path: override via BOVID_DB environment variable
+# Example: set BOVID_DB=C:\data\bovid.db
+# ---------------------------------------------------------------------------
+_db_env = os.environ.get("BOVID_DB")
+if _db_env:
+    database_module.DB_PATH = Path(_db_env)
+
+# ---------------------------------------------------------------------------
+# CORS origins: allow all in dev, restrict in production via BOVID_ALLOWED_ORIGINS
+# Example: set BOVID_ALLOWED_ORIGINS=http://localhost:8000,https://my.domain.com
+# ---------------------------------------------------------------------------
+_raw_origins = os.environ.get("BOVID_ALLOWED_ORIGINS", "")
+_cors_origins: list[str] = [o.strip() for o in _raw_origins.split(",") if o.strip()] or ["*"]
 
 # ---------------------------------------------------------------------------
 app = FastAPI(
@@ -60,7 +77,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -391,15 +408,20 @@ def list_imports(
 
 
 def _format_import(row) -> dict:
+    raw_counts = json.loads(row["counts_json"] or "{}")
+    per_sheet = raw_counts.get("perSheet", {}) if isinstance(raw_counts, dict) else {}
     return {
         "importId": row["id"],
+        "id": row["id"],
         "status": row["status"],
         "fileName": row["file_name"],
+        "filename": row["file_name"],
         "fileHash": row["file_hash"],
         "importerVersion": row["importer_ver"],
         "requiresReprocessing": row["importer_ver"] != IMPORTER_VERSION,
         "importedAt": row["imported_at"],
-        "counts": json.loads(row["counts_json"] or "{}"),
+        "counts": raw_counts,
+        "perSheet": per_sheet,
         "missingSheets": json.loads(row["problems_json"] or "{}"),
     }
 
@@ -1345,4 +1367,52 @@ def list_source_rows(
             "offset": offset,
         }
 
+
+# ---------------------------------------------------------------------------
+# Static file serving + SPA fallback (production mode only)
+# Activated when the frontend build exists at ../frontend/dist
+# In dev, run the Vite dev server separately on :5173
+# ---------------------------------------------------------------------------
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
+_DIST = Path(__file__).parent.parent / "frontend" / "dist"
+
+if _DIST.is_dir():
+    # Serve assets (JS, CSS, images) from /assets/
+    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="assets")
+
+    # SPA fallback: any path that is NOT under /api/ and NOT an asset returns index.html
+    # Unknown /api/ paths hit FastAPI's own 404 handler (returns JSON), not this route.
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def _spa_fallback(full_path: str):
+        # API routes must never reach here (they are registered before this catch-all)
+        if full_path.startswith("api/") or full_path == "api":
+            return JSONResponse(
+                status_code=404,
+                content={"error": "NOT_FOUND", "message": f"API route /{full_path} not found"},
+            )
+
+        # Strictly prevent directory traversal: candidate must resolve within _DIST
+        dist_resolved = _DIST.resolve()
+        try:
+            candidate = (_DIST / full_path).resolve()
+        except (ValueError, RuntimeError):
+            return FileResponse(str(dist_resolved / "index.html"))
+
+        # Check if the resolved candidate path is strictly within the dist directory
+        try:
+            candidate.relative_to(dist_resolved)
+        except ValueError:
+            # Attempt to escape dist directory (e.g. ../backend/main.py)
+            return JSONResponse(
+                status_code=403,
+                content={"error": "FORBIDDEN", "message": "Access denied"},
+            )
+
+        if candidate.is_file():
+            return FileResponse(str(candidate))
+
+        # Fall back to SPA index for all client-side routes
+        return FileResponse(str(dist_resolved / "index.html"))
 

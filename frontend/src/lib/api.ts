@@ -1,6 +1,8 @@
 import { getToken, clearToken } from './auth';
 
-const BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000';
+// In production (single origin), API calls are relative ('').
+// In development, VITE_API_URL can be set explicitly to 'http://127.0.0.1:8000'.
+const BASE = import.meta.env.VITE_API_URL !== undefined ? import.meta.env.VITE_API_URL : '';
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {

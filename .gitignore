@@ -8,17 +8,28 @@ venv/
 .venv/
 __pycache__/
 *.pyc
+*.pyo
 
 # Node / Frontend
 node_modules/
 dist/
 build/
 .vite/
+
+# SQLite (database files must NOT be committed)
 *.db
 *.db-wal
 *.db-shm
 *.db.maintenance
+
+# BoviD recovery / backup artefacts (may contain private farm data)
 *_before_recovery_*.json
+*_before_recovery_*.db
+bovid_backup_*.db
+
+# Source data (original Excel workbooks with farm data)
+*.xlsx
+*.xls
 
 # System files
 .DS_Store
