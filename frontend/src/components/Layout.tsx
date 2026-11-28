@@ -1,4 +1,4 @@
-import { Activity, BookOpen, CloudUpload, LayoutDashboard, LogOut, Menu, Plus, ShieldAlert, Tag, X } from 'lucide-react'
+import { Activity, BookOpen, CloudUpload, Droplets, LayoutDashboard, LogOut, Menu, Plus, ShieldAlert, Tag, X } from 'lucide-react'
 import { useState } from 'react'
 import { NavLink, Link, useLocation } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
@@ -7,6 +7,7 @@ import { eventTypesForRole } from '../lib/roles'
 const navigation = [
   { to: '/', label: 'Обзор стада', icon: LayoutDashboard },
   { to: '/animals', label: 'Паспорта', icon: BookOpen },
+  { to: '/milk-restrictions', label: 'Ограничения по молоку', icon: Droplets },
   { to: '/events', label: 'События', icon: Activity },
   { to: '/issues', label: 'Качество данных', icon: ShieldAlert },
   { to: '/imports', label: 'Импорт Excel', icon: CloudUpload },

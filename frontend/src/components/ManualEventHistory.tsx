@@ -1,6 +1,7 @@
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { getAnimal, getEventHistory, type EventRevision } from '../lib/api'
 import { editableEventFields } from '../lib/eventFields'
+import { formatMilkTime, MILK_FACT_LABELS } from '../lib/milkRestrictions'
 import { animalChoiceLabel, dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 
 const revisionTime = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Qyzylorda' })
@@ -20,6 +21,20 @@ function revisionChanges(revision: EventRevision, animalName: (id?: string) => s
       return field.type === 'date' ? dateLabel(String(value)) : String(value)
     }
     result.push([field.label, format(previous), format(next)])
+  }
+  if (after.type === 'treatment') {
+    for (const [key, label] of Object.entries(MILK_FACT_LABELS)) {
+      if (key === 'milk_withhold_days') continue
+      const previous = before.data?.[key]
+      const next = after.data?.[key]
+      if ((previous ?? '') === (next ?? '')) continue
+      const display = (value: unknown) => {
+        if (typeof value === 'boolean') return value ? 'Завершено' : 'Продолжается'
+        if (typeof value !== 'string' || value === '') return NOT_SPECIFIED
+        return key === 'last_administration_at' || key === 'milk_restriction_until' ? formatMilkTime(value) : value
+      }
+      result.push([label, display(previous), display(next)])
+    }
   }
   return result
 }

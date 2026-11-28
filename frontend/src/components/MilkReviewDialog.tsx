@@ -1,0 +1,87 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { X } from 'lucide-react'
+import { ApiError, reviewMilkTreatment, type MilkTreatment } from '../lib/api'
+import { formatMilkTime, readMilkFacts, treatmentMilkFacts } from '../lib/milkRestrictions'
+import MilkWithdrawalFields from './MilkWithdrawalFields'
+
+export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }: {
+  treatment: MilkTreatment
+  reread: (eventId: number) => Promise<MilkTreatment>
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const locked = useRef(false)
+  const [record, setRecord] = useState(treatment)
+  const [fieldError, setFieldError] = useState('')
+  const [refreshed, setRefreshed] = useState(false)
+  const client = useQueryClient()
+  useEffect(() => { if (dialog.current && !dialog.current.open) dialog.current.showModal() }, [])
+
+  const save = useMutation({
+    retry: false,
+    mutationFn: (body: Parameters<typeof reviewMilkTreatment>[1]) => reviewMilkTreatment(record.eventId, body),
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: ['milk-restrictions'] })
+      onSaved()
+    },
+    onSettled: () => { locked.current = false },
+  })
+  const load = useMutation({
+    retry: false,
+    mutationFn: () => reread(record.eventId),
+    onSuccess: latest => {
+      setRecord(latest)
+      setRefreshed(true)
+      save.reset()
+    },
+    onSettled: () => { locked.current = false },
+  })
+  const conflict = save.error instanceof ApiError && save.error.status === 409
+  const busy = save.isPending || load.isPending
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (locked.current || conflict) return
+    setFieldError('')
+    let facts
+    try {
+      facts = readMilkFacts(new FormData(event.currentTarget), true)
+    } catch (error) {
+      setFieldError(error instanceof Error ? error.message : 'Проверьте поля уточнения.')
+      return
+    }
+    locked.current = true
+    setRefreshed(false)
+    save.mutate({ ...facts, eventVersion: record.eventVersion, reviewVersion: record.reviewVersion })
+  }
+
+  return <dialog ref={dialog} className="source-dialog manual-event-dialog" aria-labelledby="milk-review-title"
+    onClose={onClose} onCancel={event => { if (locked.current) event.preventDefault() }} onClick={event => {
+      if (event.target === event.currentTarget && !locked.current) event.currentTarget.close()
+    }}>
+    <div className="source-body">
+      <header className="panel-heading"><div><h2 id="milk-review-title">Уточнение ограничения по молоку</h2><p className="text-sm text-text-secondary">{treatment.drug || 'Лечение из Excel'}</p></div>
+        <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => dialog.current?.close()}><X size={20} aria-hidden="true" /></button>
+      </header>
+      <form className="manual-event-dialog-body manual-event-form" onSubmit={submit}>
+        {refreshed && <div role="status" className="event-form-warning">Сведения перечитаны. Сверьте сохранённый ввод перед отправкой.
+          {record.review && <p>Последнее уточнение: {record.review.reviewedBy} · {formatMilkTime(record.review.reviewedAt)}{record.basis ? ' · ' + record.basis : ''}</p>}
+        </div>}
+        <fieldset disabled={busy || conflict}><MilkWithdrawalFields initial={treatmentMilkFacts(treatment)} required /></fieldset>
+        {fieldError && <p role="alert" className="event-form-error">{fieldError}</p>}
+        {save.error && <p role="alert" className="event-form-error">{save.error.message}{conflict && ' Перечитайте запись и проверьте заполненные поля.'}</p>}
+        {load.error && <p role="alert" className="event-form-error">Не удалось перечитать запись. {load.error.message}</p>}
+        <div className="manual-event-footer">
+          {conflict && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
+            if (locked.current) return
+            locked.current = true
+            load.mutate()
+          }}>{load.isPending ? 'Читаем запись…' : 'Перечитать запись'}</button>}
+          <button type="submit" className="btn-primary" disabled={busy || conflict}>{save.isPending ? 'Сохраняем…' : 'Сохранить уточнение'}</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+}

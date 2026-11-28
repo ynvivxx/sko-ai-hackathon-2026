@@ -273,7 +273,7 @@ export interface EventChangeReason {
 export interface EventCorrection extends EventChangeReason {
   date?: string;
   animalId?: string;
-  data?: Record<string, string | number | null>;
+  data?: Record<string, string | number | boolean | null>;
 }
 
 export interface EventRevision {
@@ -336,6 +336,98 @@ export interface ProblemListResponse {
   items: Problem[];
   total: number;
   groups?: { code: string; sheet: string | null; count: number; referenceCount: number; reason: string | null }[];
+}
+
+export type MilkRestrictionStatus = 'restricted' | 'needs_review' | 'no_recorded_restriction';
+
+export interface MilkFacts {
+  treatment_completed: boolean | null;
+  last_administration_at: string | null;
+  milk_withhold_days: number | null;
+  milk_restriction_until: string | null;
+  withdrawal_note: string | null;
+}
+
+export interface MilkTreatment {
+  eventId: number;
+  eventVersion: number;
+  reviewVersion: number;
+  date: string | null;
+  drug: string | null;
+  diagnosis: string | null;
+  status: MilkRestrictionStatus;
+  reason: string;
+  waitingDays: number | null;
+  lastAdministrationAt: string | null;
+  treatmentCompleted: boolean | null;
+  until: string | null;
+  calculationMethod?: 'veterinarian_recorded_end' | 'confirmed_last_administration_plus_recorded_period';
+  basis: string | null;
+  confirmedBy: string | null;
+  source: { kind: string; sheet: string | null; row: number | null; sourceRowId: number | string | null };
+  review: { revision: number; reviewedBy: string; reviewedAt: string } | null;
+}
+
+interface MilkRestriction {
+  status: MilkRestrictionStatus;
+  until: string | null;
+  hasUncertainty: boolean;
+  treatments: MilkTreatment[];
+  treatmentCount: number;
+}
+
+export interface AnimalMilkRestriction extends MilkRestriction {
+  animalId: string;
+  importId: string | null;
+  at: string;
+  timezone: string;
+}
+
+export interface MilkRestrictionRow extends MilkRestriction {
+  id: string;
+  inventoryNumber: string | null;
+  inj: string | null;
+  name: string | null;
+}
+
+export interface MilkRestrictionList {
+  items: MilkRestrictionRow[];
+  total: number;
+  counts: Record<MilkRestrictionStatus, number>;
+  importId: string | null;
+  at: string;
+  timezone: string;
+  unassignedTreatments: number;
+}
+
+export interface MilkRestrictionListParams {
+  at?: string;
+  import_id?: string;
+  search?: string;
+  status?: MilkRestrictionStatus;
+  group?: string;
+  include_exited?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export function getMilkRestrictions(params: MilkRestrictionListParams): Promise<MilkRestrictionList> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return request('/api/milk-restrictions?' + query);
+}
+
+export function getAnimalMilkRestrictions(id: string, params?: { import_id?: string; at?: string }): Promise<AnimalMilkRestriction> {
+  const query = new URLSearchParams();
+  if (params?.import_id) query.set('import_id', params.import_id);
+  if (params?.at) query.set('at', params.at);
+  return request('/api/animals/' + encodeURIComponent(id) + '/milk-restrictions?' + query);
+}
+
+export function reviewMilkTreatment(id: number, body: MilkFacts & { eventVersion: number; reviewVersion: number }): Promise<{ reviewVersion: number }> {
+  return request('/api/events/' + encodeURIComponent(id) + '/milk-review', { method: 'POST', body: JSON.stringify(body) });
 }
 
 export function getProblems(params: {

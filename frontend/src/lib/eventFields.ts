@@ -34,6 +34,7 @@ export function currentEventValues(type: string, data: Record<string, unknown>):
 export function changedEventData(type: string, data: Record<string, unknown>, values: Record<string, string>) {
   const changes: Record<string, string | number | null> = {}
   for (const field of editableEventFields(type)) {
+    if (!Object.hasOwn(values, field.key)) continue
     const value = (values[field.key] ?? '').trim()
     const previous = data[field.key] ?? null
     if (value === String(previous ?? '').trim()) continue

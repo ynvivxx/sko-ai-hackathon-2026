@@ -362,3 +362,39 @@
   .manual-event-fields { grid-template-columns: 1fr; }
   .manual-event-dialog-body { padding: .7rem; }
 }
+
+.app-sidebar nav a svg { flex: 0 0 auto; }
+.milk-filters { display: grid; grid-template-columns: minmax(15rem, 1.3fr) minmax(14rem, .9fr) auto; align-items: center; gap: .7rem; padding: .85rem; }
+.milk-exited-filter { display: flex; align-items: center; gap: .4rem; font-size: .875rem; color: var(--quiet); }
+.milk-warning { display: flex; align-items: flex-start; gap: .52rem; padding: .75rem .85rem; border: 1px solid #efdaaa; border-radius: .65rem; background: #fff4da; color: #76520b; }
+.milk-warning > svg { flex: 0 0 auto; margin-top: .12rem; }
+.milk-warning p { font-size: .875rem; }
+.milk-list-table { min-width: 39rem; }
+.milk-list-table td, .milk-list-table th { vertical-align: top; }
+.passport-milk { margin-bottom: .9rem; }
+.passport-milk-body { display: grid; gap: .65rem; padding: .75rem .9rem .9rem; }
+.passport-milk-body .manual-event-notice { margin: 0; }
+.milk-summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem .75rem; font-size: .85rem; color: var(--quiet); }
+.milk-summary strong { color: var(--ink); font-size: .96rem; }
+.milk-treatment { border: 1px solid var(--line); border-radius: .65rem; padding: .65rem .75rem; }
+.milk-treatment-heading { display: flex; align-items: center; justify-content: space-between; gap: .4rem; flex-wrap: wrap; }
+.milk-treatment-heading h3 { font-size: .91rem; font-weight: 700; }
+.milk-treatment-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .38rem .65rem; margin-top: .55rem; }
+.milk-treatment-facts dt { color: var(--quiet); font-size: .78rem; }
+.milk-treatment-facts dd { font-size: .87rem; overflow-wrap: anywhere; }
+.milk-treatment-basis { grid-column: 1 / -1; }
+.milk-treatment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.milk-treatment-actions:not(:empty) { margin-top: .6rem; }
+.milk-other-treatments summary { cursor: pointer; color: var(--green); font-size: .88rem; font-weight: 650; }
+.milk-other-treatments .milk-treatment, .milk-other-treatments .milk-fact-fields { margin-top: .55rem; }
+.milk-fact-fields { display: grid; gap: .65rem; }
+.milk-time-fields { min-width: 0; border: 1px solid var(--line); border-radius: .55rem; padding: .35rem .55rem .55rem; }
+.milk-time-fields legend { padding-inline: .25rem; margin-bottom: 0; }
+.milk-time-fields > div { display: grid; grid-template-columns: 1.25fr 1fr minmax(6rem,.75fr); gap: .4rem; }
+.milk-time-fields label { min-width: 0; }
+.milk-fact-note textarea { display: block; resize: vertical; padding-block: .45rem; }
+@media (max-width: 780px) { .milk-filters { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 480px) {
+  .milk-treatment-facts, .milk-time-fields > div { grid-template-columns: 1fr; }
+  .milk-filters .registry-search .btn-secondary { padding-inline: .45rem; }
+}

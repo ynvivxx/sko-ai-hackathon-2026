@@ -159,3 +159,24 @@ test('mutations require the create permission, an active manual event and a curr
   assert.equal(canChangeEvent('operator', {...event, recordStatus: 'cancelled'}), false)
   assert.equal(canChangeEvent('operator', {...event, version: undefined}), false)
 })
+
+test('milk restriction requests encode timezone offsets and send both imported review versions', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push([new URL(url), options])
+    return new Response('{}', {status: 200})
+  })
+  await api.getMilkRestrictions({at:'2026-11-28T10:00:00+05:00', status:'needs_review', limit:30, offset:30})
+  await api.getAnimalMilkRestrictions('test-animal', {import_id:'case'})
+  const facts = {eventVersion:8, reviewVersion:2, treatment_completed:false, last_administration_at:null,
+    milk_withhold_days:0, milk_restriction_until:null, withdrawal_note:'Проверка'}
+  await api.reviewMilkTreatment(17, facts)
+  assert.equal(calls[0][0].pathname, '/api/milk-restrictions')
+  assert.equal(calls[0][0].searchParams.get('at'), '2026-11-28T10:00:00+05:00')
+  assert.equal(calls[0][0].searchParams.get('offset'), '30')
+  assert.equal(calls[1][0].pathname, '/api/animals/test-animal/milk-restrictions')
+  assert.equal(calls[1][0].searchParams.get('import_id'), 'case')
+  assert.equal(calls[2][0].pathname, '/api/events/17/milk-review')
+  assert.equal(calls[2][1].method, 'POST')
+  assert.deepEqual(JSON.parse(calls[2][1].body), facts)
+})
