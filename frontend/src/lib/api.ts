@@ -5,7 +5,7 @@ import { getToken, clearToken } from './auth';
 const BASE = import.meta.env.VITE_API_URL !== undefined ? import.meta.env.VITE_API_URL : '';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
     this.name = 'ApiError';
   }
@@ -49,14 +49,17 @@ async function request<T>(
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       const detail = body?.detail;
+      const errorCode = detail?.error ?? body?.error?.code ?? body?.error;
+      if (typeof errorCode === 'string') code = errorCode;
       msg = body?.error?.message ?? detail?.message ?? (typeof detail === 'string' ? detail : Array.isArray(detail) ? detail.map((d: {msg?: string}) => d.msg).join('; ') : body?.message) ?? msg;
     } catch {
       /* ignore */
     }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, code);
   }
 
   if (res.status === 204) return undefined as unknown as T;
@@ -237,6 +240,9 @@ export interface EventItem {
   resolvedAt: string | null;
   resolutionOrigin?: { decisionId: number; applicationMethod: string; resolvedBy: string | null; resolvedAt: string | null; resolutionNote?: string | null } | null;
   animalId?: string;
+  recordStatus?: 'active' | 'cancelled';
+  version?: number;
+  cancellationNote?: string | null;
 }
 
 export interface EventListResponse {
@@ -246,7 +252,7 @@ export interface EventListResponse {
 
 export function getAnimalEvents(
   animalId: string,
-  params?: { import_id?: string; event_type?: string; event_types?: readonly string[]; limit?: number; offset?: number; newest_first?: boolean },
+  params?: { import_id?: string; event_type?: string; event_types?: readonly string[]; limit?: number; offset?: number; newest_first?: boolean; include_cancelled?: boolean },
 ): Promise<EventListResponse> {
   const q = new URLSearchParams();
   if (params) {
@@ -257,6 +263,44 @@ export function getAnimalEvents(
     if (event_types?.length) q.set('event_types', event_types.join(','));
   }
   return request(`/api/animals/${animalId}/events?${q}`);
+}
+
+export interface EventChangeReason {
+  version: number;
+  note: string;
+}
+
+export interface EventCorrection extends EventChangeReason {
+  date?: string;
+  animalId?: string;
+  data?: Record<string, string | number | null>;
+}
+
+export interface EventRevision {
+  version: number;
+  action: string;
+  changedBy: string;
+  changedAt: string;
+  note: string;
+  before: EventItem;
+  after: EventItem;
+}
+
+export interface EventChangeHistory {
+  event: EventItem;
+  revisions: EventRevision[];
+}
+
+export function correctEvent(id: string | number, body: EventCorrection): Promise<EventItem> {
+  return request('/api/events/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body) });
+}
+
+export function cancelEvent(id: string | number, body: EventChangeReason): Promise<EventItem> {
+  return request('/api/events/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function getEventHistory(id: string | number): Promise<EventChangeHistory> {
+  return request('/api/events/' + encodeURIComponent(id) + '/history');
 }
 
 export function createEvent(body: Record<string, unknown>, operationKey?: string): Promise<EventItem> {

@@ -132,7 +132,8 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
       {!!state.contradictions?.length && <div className="passport-notice"><TriangleAlert size={18} aria-hidden="true" /><div>{state.contradictions.map((item, index) => <p key={index}>{item}</p>)}</div></div>}
       {invalidNumbers.length > 0 && <details className="passport-detail"><summary>Числовые показатели для проверки ({invalidNumbers.length})</summary>{invalidNumbers.map(problem => <div className="mt-2" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-action" onClick={() => setSourceRowId(String(problem.source?.sourceRowId))}>Открыть исходную строку</button>}</div>)}</details>}
       {corrections.length > 0 && <details className="passport-detail"><summary>Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
-    </section> : <PassportEventSection animalId={passport.id} importId={importId} tab={tab} offset={eventOffset}
+    </section> : <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
+      importId={importId} tab={tab} offset={eventOffset}
       onOffset={onEventOffset} onSource={setSourceRowId} />}
     </div>
     {sourceRowId && <SourceRowPanel sourceRowId={sourceRowId} onClose={() => setSourceRowId(null)} />}

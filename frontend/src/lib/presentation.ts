@@ -1,4 +1,4 @@
-import type { EventItem } from './api'
+import type { AnimalListItem, EventItem } from './api'
 
 export const EVENT_LABELS: Record<string, string> = {
   movement: 'Перемещение', calving: 'Отёл', insemination: 'Осеменение',
@@ -12,6 +12,13 @@ export const FIELD_LABELS: Record<string, string> = {
 }
 
 export const NOT_SPECIFIED = 'Не указано'
+
+export type AnimalChoice = Pick<AnimalListItem, 'id' | 'inventoryNumber' | 'name' | 'inj'>
+
+export function animalChoiceLabel(animal?: AnimalChoice | null) {
+  if (!animal) return 'Карточка недоступна'
+  return [animal.inventoryNumber && '№ ' + animal.inventoryNumber, animal.name, animal.inj].filter(Boolean).join(' · ') || 'Животное без номера и клички'
+}
 
 export function dateLabel(value: string | null | undefined): string {
   if (!value) return 'Дата не указана'

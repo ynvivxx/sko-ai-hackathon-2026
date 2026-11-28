@@ -101,3 +101,61 @@ test('passport event requests preserve server paging and send comma-separated ty
     assert.equal(url.searchParams.get('offset'), '30')
   }
 })
+
+test('manual event actions use the version supplied by the caller and keep history read-only', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push([new URL(url), options])
+    return new Response(JSON.stringify({event: {id: 51}, revisions: []}), {status: 200})
+  })
+  await api.correctEvent(51, {version: 7, note: 'Сверка с журналом', data: {milk_kg: 25}})
+  await api.cancelEvent(51, {version: 8, note: 'Повторная запись'})
+  await api.getEventHistory(51)
+  await api.getAnimalEvents('animal-1', {include_cancelled: true, event_type: 'milk_test'})
+  assert.equal(calls[0][0].pathname, '/api/events/51')
+  assert.equal(calls[0][1].method, 'PATCH')
+  assert.equal(calls[0][1].headers['Idempotency-Key'], undefined)
+  assert.deepEqual(JSON.parse(calls[0][1].body), {version: 7, note: 'Сверка с журналом', data: {milk_kg: 25}})
+  assert.equal(calls[1][0].pathname, '/api/events/51/cancel')
+  assert.equal(calls[1][1].method, 'POST')
+  assert.deepEqual(JSON.parse(calls[1][1].body), {version: 8, note: 'Повторная запись'})
+  assert.equal(calls[2][0].pathname, '/api/events/51/history')
+  assert.equal(calls[2][1].body, undefined)
+  assert.equal(calls[3][0].searchParams.get('include_cancelled'), 'true')
+})
+
+test('a version conflict carries its server code and stays distinct from an event after exit', async t => {
+  let calls = 0
+  const codes = ['EVENT_VERSION_CONFLICT', 'EVENT_AFTER_EXIT']
+  t.mock.method(globalThis, 'fetch', async () => {
+    const error = codes[calls++]
+    return new Response(JSON.stringify({detail: {error, message: 'Сообщение сервера'}}), {status: 409})
+  })
+  for (const code of codes) {
+    await assert.rejects(api.correctEvent('51', {version: 2, note: 'Проверка', data: {milk_kg: 25}}),
+      error => error instanceof api.ApiError && error.status === 409 && error.code === code && error.message === 'Сообщение сервера')
+  }
+  assert.equal(calls, 2)
+})
+
+test('correcting a manual event sends only changed fields and preserves numeric zero', async () => {
+  const { currentEventValues, changedEventData } = await sourceModule('../src/lib/eventFields.ts')
+  const original = {milk_kg: 24, fat_percent: 4.1, dim: 3, recordWarnings: []}
+  const values = currentEventValues('milk_test', original)
+  assert.deepEqual(changedEventData('milk_test', original, values), {})
+  const changed = {...values, milk_kg: '25', fat_percent: '', dim: '0'}
+  assert.deepEqual(changedEventData('milk_test', original, changed), {milk_kg: 25, fat_percent: null, dim: 0})
+})
+
+test('mutations require the create permission, an active manual event and a current version', async () => {
+  const { canChangeEvent } = await sourceModule('../src/lib/roles.ts')
+  const event = { type: 'milk_test', version: 3, recordStatus: 'active', source: {kind: 'manual'} }
+  assert.equal(canChangeEvent('operator', event), true)
+  assert.equal(canChangeEvent('zootechnician', event), true)
+  assert.equal(canChangeEvent('veterinarian', event), false)
+  assert.equal(canChangeEvent('veterinarian', {...event, type: 'treatment'}), true)
+  assert.equal(canChangeEvent('manager', event), false)
+  assert.equal(canChangeEvent('operator', {...event, source: {kind: 'excel'}}), false)
+  assert.equal(canChangeEvent('operator', {...event, recordStatus: 'cancelled'}), false)
+  assert.equal(canChangeEvent('operator', {...event, version: undefined}), false)
+})
