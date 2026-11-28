@@ -7,3 +7,14 @@ const eventTypes: Record<string, readonly string[]> = {
 export function eventTypesForRole(role?: string): readonly string[] {
   return eventTypes[role ?? ''] ?? []
 }
+
+export function canChangeEvent(role: string | undefined, event: {
+  type: string
+  source?: { kind: string } | null
+  recordStatus?: string
+  version?: number
+}) {
+  return event.source?.kind === 'manual' && event.recordStatus === 'active'
+    && typeof event.version === 'number' && Number.isInteger(event.version) && event.version > 0
+    && eventTypesForRole(role).includes(event.type)
+}

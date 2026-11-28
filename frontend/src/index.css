@@ -335,3 +335,30 @@
   .passport-event-table .event-table-date { position: sticky; left: 0; z-index: 1; background: white; box-shadow: 1px 0 var(--line); }
   .passport-event-table th:first-child { position: sticky; left: 0; z-index: 1; }
 }
+
+.manual-event-actions { display: flex; flex-wrap: wrap; gap: .15rem .55rem; }
+.manual-event-actions button { font-size: .81rem; text-align: left; }
+.cancelled-event-row td { background: #f6f7f3; color: var(--quiet); }
+.manual-event-notice { margin: .7rem 1rem; padding: .65rem .8rem; border-radius: .55rem; background: #edf4e9; color: #28543c; font-size: .9rem; }
+.manual-event-dialog { width: min(100% - 1.5rem, 41rem); }
+.manual-event-dialog-body { padding: 1rem; }
+.manual-event-form { display: grid; gap: .75rem; }
+.manual-event-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem .85rem; min-width: 0; }
+.manual-event-reason, .manual-event-animal, .manual-event-summary { grid-column: 1 / -1; }
+.manual-event-reason textarea { display: block; resize: vertical; padding-block: .5rem; }
+.manual-event-summary { display: grid; gap: .65rem; }
+.manual-event-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
+.event-form-error, .event-form-warning { padding: .55rem .7rem; border-radius: .5rem; font-size: .88rem; }
+.event-form-error { background: #fff1ee; color: #972f28; }
+.event-form-warning { background: #fff4da; color: #76520b; }
+.manual-history-item { border: 1px solid var(--line); border-radius: .7rem; padding: .65rem .75rem; background: #fbfcf8; overflow-wrap: anywhere; }
+.manual-history-item > div { margin-bottom: .35rem; }
+.manual-history-item h3 { font-weight: 700; }
+.manual-history-item time, .manual-history-item p { font-size: .85rem; color: var(--quiet); }
+.manual-history-changes { margin-top: .55rem; table-layout: fixed; }
+.manual-history-changes td, .manual-history-changes th { padding: .38rem .43rem; font-size: .83rem; vertical-align: top; }
+.manual-history-changes tbody th { background: transparent; }
+@media (max-width: 520px) {
+  .manual-event-fields { grid-template-columns: 1fr; }
+  .manual-event-dialog-body { padding: .7rem; }
+}
