@@ -1,0 +1,42 @@
+"""Rules for newly entered facts. Imported source records are never rewritten."""
+from farm_time import cutoff_date
+from importer import normalize_date, classify_status
+from passport_fields import corrected_snapshot
+
+
+class EventRuleError(ValueError):
+    def __init__(self, status, code, message, details=None):
+        super().__init__(message)
+        self.status, self.code, self.details = status, code, details
+
+
+def validate_manual_fact(db, import_id, animal_id, raw_date, event_type, exclude_event_id=None):
+    day, _, status = normalize_date(raw_date)
+    if status != 'normalized' or not day:
+        raise EventRuleError(422, 'INVALID_DATE', 'Укажите действительную дату события; пустая дата недопустима')
+    if day > cutoff_date():
+        raise EventRuleError(422, 'FUTURE_EVENT_DATE', 'Дата состоявшегося события не может быть в будущем (UTC+5)')
+    row = db.execute('SELECT * FROM animal_snapshots WHERE import_id=? AND animal_id=?', (import_id, animal_id)).fetchone()
+    if row is None:
+        raise EventRuleError(409, 'ANIMAL_NOT_IN_IMPORT', 'Животное отсутствует в выбранном реестре; проверьте его идентификатор')
+    snapshot = corrected_snapshot(db, animal_id, row)
+    birth, _, birth_status = normalize_date(snapshot.get('birth_date'))
+    if birth_status == 'normalized' and birth and day < birth:
+        raise EventRuleError(422, 'EVENT_BEFORE_BIRTH', 'Событие датировано раньше указанной даты рождения', {'birthDate':birth})
+    exits = db.execute("""SELECT event_date FROM events WHERE animal_id=? AND type='exit'
+        AND resolution_status='resolved' AND record_status='active' AND event_date IS NOT NULL AND event_date!=''
+        AND (import_id=? OR source='manual') AND (? IS NULL OR id!=?) ORDER BY event_date""",
+        (animal_id, import_id, exclude_event_id, exclude_event_id)).fetchall()
+    earlier_exit = next((r[0] for r in exits if r[0] < day), None)
+    if earlier_exit:
+        raise EventRuleError(409, 'EVENT_AFTER_EXIT', 'Дата события позже подтверждённого выбытия. Проверьте дату события или исправьте ошибочную запись выбытия', {'exitDate':earlier_exit})
+    warnings = []
+    if not exits and classify_status(snapshot.get('status')) == 'exited':
+        warnings.append({'code':'EXIT_DATE_UNKNOWN','message':'В реестре животное выбыло, но подтверждённая дата выбытия отсутствует; порядок событий проверить нельзя'})
+    if event_type == 'exit':
+        later = db.execute("""SELECT COUNT(*) FROM events WHERE animal_id=? AND record_status='active'
+            AND resolution_status='resolved' AND (import_id=? OR source='manual') AND event_date>?
+            AND (? IS NULL OR id!=?)""", (animal_id,import_id,day,exclude_event_id,exclude_event_id)).fetchone()[0]
+        if later:
+            warnings.append({'code':'EXISTING_EVENTS_AFTER_EXIT','count':later,'message':'Уже существуют события после этой даты выбытия; проверьте хронологию'})
+    return day, warnings

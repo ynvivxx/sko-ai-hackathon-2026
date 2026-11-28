@@ -1386,11 +1386,11 @@ def _cross_checks(db, import_id: str) -> None:
     # Animals with insemination but no calving
     for row in db.execute(
         """SELECT DISTINCT e.animal_id FROM events e
-           WHERE e.import_id=? AND e.type='insemination'
+           WHERE e.import_id=? AND e.type='insemination' AND e.record_status='active'
              AND e.animal_id IS NOT NULL
              AND NOT EXISTS (
                  SELECT 1 FROM events c
-                 WHERE c.animal_id=e.animal_id AND c.type='calving'
+                 WHERE c.animal_id=e.animal_id AND c.type='calving' AND c.record_status='active'
              )""",
         (import_id,),
     ):

@@ -50,7 +50,7 @@ def compute_animal_state(
         SELECT type, event_date, data_json, source, import_id, created_at
         FROM events
         WHERE animal_id=?
-          AND resolution_status='resolved'
+          AND resolution_status='resolved' AND record_status='active'
           AND event_date IS NOT NULL
           AND event_date != ''
           AND event_date <= ?
@@ -133,7 +133,7 @@ def compute_animal_state(
     # 4. Check for future events (> cutoff_date) and undated events
     future_sql = """
         SELECT COUNT(*) FROM events
-        WHERE animal_id=? AND resolution_status='resolved'
+        WHERE animal_id=? AND resolution_status='resolved' AND record_status='active'
           AND event_date > ?
     """
     future_params = [animal_id, cutoff_date]
@@ -145,7 +145,7 @@ def compute_animal_state(
 
     undated_sql = """
         SELECT COUNT(*) FROM events
-        WHERE animal_id=? AND resolution_status='resolved'
+        WHERE animal_id=? AND resolution_status='resolved' AND record_status='active'
           AND (event_date IS NULL OR event_date = '')
     """
     undated_params = [animal_id]

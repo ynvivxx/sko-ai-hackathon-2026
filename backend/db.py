@@ -146,6 +146,11 @@ CREATE TABLE IF NOT EXISTS events (
     created_at        TEXT,
     resolved_by       TEXT,
     resolved_at       TEXT,
+    record_status     TEXT NOT NULL DEFAULT 'active',
+    version           INTEGER NOT NULL DEFAULT 1,
+    updated_by        TEXT,
+    updated_at        TEXT,
+    cancellation_note TEXT,
     FOREIGN KEY(import_id)    REFERENCES imports(id),
     FOREIGN KEY(animal_id)    REFERENCES animals(id),
     FOREIGN KEY(source_row_id) REFERENCES source_rows(id)
@@ -154,6 +159,19 @@ CREATE INDEX IF NOT EXISTS idx_events_animal   ON events(animal_id);
 CREATE INDEX IF NOT EXISTS idx_events_import   ON events(import_id);
 CREATE INDEX IF NOT EXISTS idx_events_type     ON events(import_id, type);
 CREATE INDEX IF NOT EXISTS idx_events_date     ON events(animal_id, event_date);
+
+CREATE TABLE IF NOT EXISTS event_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    version INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    before_json TEXT NOT NULL,
+    after_json TEXT NOT NULL,
+    changed_by TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    note TEXT NOT NULL,
+    UNIQUE(event_id, version)
+);
 
 -- ── Bulls ─────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS bulls (
@@ -196,6 +214,7 @@ CREATE INDEX IF NOT EXISTS idx_problems_code   ON problems(import_id, code);
 CREATE TABLE IF NOT EXISTS manual_event_resolutions (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     file_hash         TEXT,
+    source_import_id  TEXT REFERENCES imports(id),
     source_sheet      TEXT NOT NULL,
     source_row        INTEGER NOT NULL,
     event_type        TEXT,
@@ -329,6 +348,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # 3. Events table columns
     if "events" in old_tables:
         ev_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+        for name, definition in {
+            'record_status': "TEXT NOT NULL DEFAULT 'active'",
+            'version': 'INTEGER NOT NULL DEFAULT 1',
+            'updated_by': 'TEXT', 'updated_at': 'TEXT', 'cancellation_note': 'TEXT',
+        }.items():
+            if name not in ev_cols:
+                conn.execute(f'ALTER TABLE events ADD COLUMN {name} {definition}')
         if "resolution_method" not in ev_cols:
             conn.execute("ALTER TABLE events ADD COLUMN resolution_method TEXT")
         if "source_row_id" not in ev_cols:
@@ -490,6 +516,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )"""
     )
     mer_cols = {row[1] for row in conn.execute("PRAGMA table_info(manual_event_resolutions)").fetchall()}
+    if 'source_import_id' not in mer_cols:
+        conn.execute('ALTER TABLE manual_event_resolutions ADD COLUMN source_import_id TEXT REFERENCES imports(id)')
     if "is_superseded" not in mer_cols:
         conn.execute("ALTER TABLE manual_event_resolutions ADD COLUMN is_superseded INTEGER NOT NULL DEFAULT 0")
     if "superseded_by" not in mer_cols:
@@ -516,6 +544,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mera_decision ON manual_event_resolution_applications(decision_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mera_import ON manual_event_resolution_applications(target_import_id)")
+    # Restore legacy origin only when an application proves a single import.
+    conn.execute("""UPDATE manual_event_resolutions SET source_import_id=(
+        SELECT MIN(target_import_id) FROM manual_event_resolution_applications a WHERE a.decision_id=manual_event_resolutions.id AND a.application_method='direct_manual')
+        WHERE source_import_id IS NULL AND id IN (
+        SELECT decision_id FROM manual_event_resolution_applications WHERE application_method='direct_manual' GROUP BY decision_id HAVING COUNT(DISTINCT target_import_id)=1)""")
+    null_imports = conn.execute('SELECT id FROM imports WHERE file_hash IS NULL').fetchall()
+    if len(null_imports) == 1:
+        conn.execute("""UPDATE manual_event_resolutions SET source_import_id=? WHERE file_hash IS NULL AND source_import_id IS NULL
+            AND EXISTS (SELECT 1 FROM events e WHERE e.import_id=? AND e.source_sheet=manual_event_resolutions.source_sheet
+                AND e.source_row=manual_event_resolutions.source_row)""", (null_imports[0][0],null_imports[0][0]))
 
     # 7. Seed default users if the users table is empty
     # Set BOVID_SEED_USERS=0 to disable automatic demo user creation in production

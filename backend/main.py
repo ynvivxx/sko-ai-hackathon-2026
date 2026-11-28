@@ -44,6 +44,8 @@ from fastapi.responses import JSONResponse
 from db import connect, init_db
 from farm_time import cutoff_date
 from idempotency import operation_identity
+from event_rules import validate_manual_fact, EventRuleError
+from manual_resolutions import save_resolution
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
@@ -455,7 +457,7 @@ def _herd_items(db, iid, cutoff, search=None):
         placeholders = ','.join('?' for _ in rows)
         history_ids = {r[0] for r in db.execute(f"""SELECT DISTINCT animal_id FROM events
             WHERE animal_id IN ({placeholders}) AND (import_id=? OR source='manual')
-            AND resolution_status='resolved' AND event_date IS NOT NULL AND event_date!='' AND event_date<=?""",
+            AND resolution_status='resolved' AND record_status='active' AND event_date IS NOT NULL AND event_date!='' AND event_date<=?""",
             [row['animal_id'] for row in rows] + [iid, cutoff])}
     items = []
     event_map, correction_map = {}, {}
@@ -464,7 +466,7 @@ def _herd_items(db, iid, cutoff, search=None):
         for event in db.execute("""SELECT id,animal_id,type,event_date,
             CASE WHEN type IN ('movement','exit') THEN data_json ELSE '{}' END AS data_json,
             source,import_id,created_at FROM events
-            WHERE (import_id=? OR source='manual') AND resolution_status='resolved' AND animal_id IS NOT NULL""", (iid,)):
+            WHERE (import_id=? OR source='manual') AND resolution_status='resolved' AND record_status='active' AND animal_id IS NOT NULL""", (iid,)):
             event_map.setdefault(event['animal_id'], []).append(event)
             if event['event_date'] and event['event_date'] <= cutoff:
                 history_ids.add(event['animal_id'])
@@ -519,7 +521,7 @@ def herd_summary(import_id: str | None = Query(None), as_of: str | None = Query(
                 'withoutHistory': len(_filter_herd(items, without_history=True))},
             'groups': [{'name': group, 'count': len(_filter_herd(items, group=group))} for group in groups],
             'attention': attention,
-            'unassignedEvents': db.execute("SELECT COUNT(*) FROM events WHERE import_id=? AND animal_id IS NULL", (iid,)).fetchone()[0],
+            'unassignedEvents': db.execute("SELECT COUNT(*) FROM events WHERE import_id=? AND animal_id IS NULL AND record_status='active'", (iid,)).fetchone()[0],
         }
 
 
@@ -596,7 +598,7 @@ def animal_detail(
         if iid:
             events = db.execute(
                 """SELECT e.* FROM events e
-                   WHERE e.animal_id=? AND (e.import_id=? OR e.source='manual')
+                   WHERE e.animal_id=? AND e.record_status='active' AND (e.import_id=? OR e.source='manual')
                    ORDER BY e.event_date IS NULL, e.event_date, e.id""",
                 (animal_id, iid),
             ).fetchall()
@@ -609,7 +611,7 @@ def animal_detail(
         else:
             events = db.execute(
                 """SELECT e.* FROM events e
-                   WHERE e.animal_id=?
+                   WHERE e.animal_id=? AND e.record_status='active'
                    ORDER BY e.event_date IS NULL, e.event_date, e.id""",
                 (animal_id,),
             ).fetchall()
@@ -717,11 +719,20 @@ def animal_events(
     animal_id: str,
     import_id: str | None = Query(None),
     event_type: str | None = Query(None),
+    event_types: str | None = Query(None, description="Типы событий через запятую; нельзя сочетать с event_type"),
     newest_first: bool = Query(False),
+    include_cancelled: bool = Query(False),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
 ):
+    if event_type is not None and event_types is not None:
+        _error(422, "CONFLICTING_FILTERS", "Используйте event_type или event_types, но не оба параметра")
+    selected_types = None
+    if event_types is not None:
+        selected_types = list(dict.fromkeys(value.strip() for value in event_types.split(',')))
+        if not selected_types or any(value not in EVENT_PERMISSION for value in selected_types):
+            _error(422, "INVALID_EVENT_TYPES", "Укажите поддерживаемые типы событий через запятую без пустых значений")
     with connect() as db:
         if import_id is None:
             animal_id = canonical_id(db, animal_id)
@@ -736,9 +747,14 @@ def animal_events(
             sql = "SELECT * FROM events WHERE animal_id=?"
             params = [animal_id]
 
+        if not include_cancelled:
+            sql += " AND record_status='active'"
         if event_type:
             sql += " AND type=?"
             params.append(event_type)
+        if selected_types:
+            sql += " AND type IN (" + ','.join('?' for _ in selected_types) + ")"
+            params.extend(selected_types)
         sql += " ORDER BY event_date IS NULL, event_date DESC, id DESC" if newest_first else " ORDER BY event_date IS NULL, event_date, id"
         rows, total = _paginate(sql, params, limit, offset, db)
         return {
@@ -752,6 +768,7 @@ def animal_events(
 def _format_event(e, db=None) -> dict:
     result = {
         "id": e["id"],
+        "animalId": e["animal_id"],
         "type": e["type"],
         "date": e["event_date"],
         "rawDate": e["raw_date"],
@@ -766,6 +783,11 @@ def _format_event(e, db=None) -> dict:
         "resolutionMethod": e["resolution_method"],
         "createdBy": e["created_by"],
         "createdAt": e["created_at"],
+        "recordStatus": e["record_status"] if 'record_status' in e.keys() else 'active',
+        "version": e["version"] if 'version' in e.keys() else 1,
+        "updatedBy": e["updated_by"] if 'updated_by' in e.keys() else None,
+        "updatedAt": e["updated_at"] if 'updated_at' in e.keys() else None,
+        "cancellationNote": e["cancellation_note"] if 'cancellation_note' in e.keys() else None,
         "resolvedBy": e["resolved_by"] if "resolved_by" in e.keys() else None,
         "resolvedAt": e["resolved_at"] if "resolved_at" in e.keys() else None,
     }
@@ -809,6 +831,8 @@ def create_event(
         _error(400, "MISSING_FIELD", "РџРѕР»Рµ 'type' РѕР±СЏР·Р°С‚РµР»СЊРЅРѕ")
 
     # Permission check
+    if not isinstance(event_type, str):
+        _error(422, "INVALID_EVENT_TYPE", "Тип события должен быть строкой")
     perm = EVENT_PERMISSION.get(event_type)
     if perm is None:
         _error(400, "UNSUPPORTED_TYPE", f"РўРёРї СЃРѕР±С‹С‚РёСЏ В«{event_type}В» РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ")
@@ -855,7 +879,10 @@ def create_event(
             _error(409, "NO_DATA", "РЎРЅР°С‡Р°Р»Р° РІС‹РїРѕР»РЅРёС‚Рµ РёРјРїРѕСЂС‚ РґР°РЅРЅС‹С…")
 
         # Resolve animal
-        animal_id = canonical_id(db, payload.get("animalId"))
+        supplied_animal = payload.get('animalId')
+        if supplied_animal is not None and (not isinstance(supplied_animal, str) or not supplied_animal.strip()):
+            _error(422, 'INVALID_ANIMAL_ID', 'animalId должен быть непустой строкой')
+        animal_id = canonical_id(db, supplied_animal)
         if animal_id is None:
             # Try by inventory number
             inv = payload.get("inventoryNumber")
@@ -878,6 +905,11 @@ def create_event(
         if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
             _error(404, "ANIMAL_NOT_FOUND", "Р–РёРІРѕС‚РЅРѕРµ РЅРµ РЅР°Р№РґРµРЅРѕ")
 
+        try:
+            date_iso, record_warnings = validate_manual_fact(db, iid, animal_id, raw_date, event_type)
+        except EventRuleError as exc:
+            _error(exc.status, exc.code, str(exc), exc.details)
+
         data = {k: v for k, v in payload.items()
                 if k not in ("type", "animalId", "inventoryNumber", "inj", "date")}
         try:
@@ -885,6 +917,8 @@ def create_event(
         except Exception as exc:
             _error(422, "INVALID_EVENT_DATA", str(exc))
 
+        if record_warnings:
+            validated_data['recordWarnings'] = record_warnings
         now = datetime.now(timezone.utc).isoformat()
 
         cur = db.execute(
@@ -908,6 +942,7 @@ def create_event(
             "type": event_type,
             "date": date_iso,
             "source": {"sheet": "manual", "row": 0, "kind": "manual"},
+            "version": 1, "recordStatus": "active", "warnings": record_warnings,
             "createdBy": user["username"],
             "createdAt": now,
         }
@@ -920,6 +955,114 @@ def create_event(
                  json.dumps(result, ensure_ascii=False), cur.lastrowid, now))
             return JSONResponse(status_code=200, content=result, headers={"Idempotency-Replayed":"false"})
         return result
+
+
+def _begin_event_write(db):
+    try:
+        db.execute('BEGIN IMMEDIATE')
+    except sqlite3.OperationalError as exc:
+        if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
+            raise
+        raise HTTPException(status_code=503, detail={'error':'DATABASE_BUSY','message':'База занята. Повторите действие после обновления записи.'}, headers={'Retry-After':'1'}) from exc
+
+
+def _event_for_change(db, event_id, user, payload):
+    if user is None:
+        _error(401, "UNAUTHORIZED", "Требуется авторизация")
+    ev = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+    if ev is None:
+        _error(404, "EVENT_NOT_FOUND", "Событие не найдено")
+    if EVENT_PERMISSION.get(ev['type']) not in ROLE_PERMISSIONS.get(user['role'], set()):
+        _error(403, "FORBIDDEN", "Ваша роль не может исправлять события этого типа")
+    if ev['source'] != 'manual':
+        _error(409, "SOURCE_EVENT_READ_ONLY", "Запись Excel сохраняется как первоисточник; исправьте файл и выполните импорт")
+    if ev['record_status'] != 'active':
+        _error(409, "EVENT_CANCELLED", "Событие уже отменено; история изменений сохранена")
+    version = payload.get('version')
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        _error(422, "VERSION_REQUIRED", "Передайте текущую целочисленную version события")
+    if version != ev['version']:
+        _error(409, "EVENT_VERSION_CONFLICT", "Событие уже изменено. Обновите запись перед исправлением", {'currentVersion':ev['version']})
+    note = payload.get('note')
+    if not isinstance(note, str) or not note.strip() or len(note) > 2000:
+        _error(422, "NOTE_REQUIRED", "Укажите основание исправления или отмены (до 2000 символов)")
+    return ev, note.strip()
+
+
+def _save_event_revision(db, before, event_id, action, user, note):
+    after = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+    old, new = _format_event(before, db), _format_event(after, db)
+    db.execute("""INSERT INTO event_revisions(event_id,version,action,before_json,after_json,changed_by,changed_at,note)
+        VALUES(?,?,?,?,?,?,?,?)""", (event_id,after['version'],action,json.dumps(old,ensure_ascii=False),
+        json.dumps(new,ensure_ascii=False),user['username'],after['updated_at'],note))
+    _audit(db, user, action, 'event', str(event_id), {'before':old,'after':new,'note':note})
+    return new
+
+
+@app.patch('/api/events/{event_id}')
+def correct_event(event_id: int, payload: dict = Body(...), user: dict = Depends(require_read)):
+    with connect() as db:
+        _begin_event_write(db)
+        ev, note = _event_for_change(db, event_id, user, payload)
+        if set(payload) - {'version','note','date','animalId','data'}:
+            _error(422, "INVALID_FIELDS", "Можно исправить только date, animalId и поля data; тип события неизменяем")
+        target = payload.get('animalId', ev['animal_id'])
+        if not isinstance(target, str) or not target.strip():
+            _error(422, "INVALID_ANIMAL_ID", "Укажите animalId животного")
+        target = canonical_id(db, target)
+        if db.execute('SELECT 1 FROM animals WHERE id=?', (target,)).fetchone() is None:
+            _error(404, 'ANIMAL_NOT_FOUND', 'Животное не найдено')
+        iid = _current_import_id(db)
+        try:
+            day, warnings = validate_manual_fact(db, iid, target, payload.get('date',ev['event_date']), ev['type'], ev['id'])
+        except EventRuleError as exc:
+            _error(exc.status, exc.code, str(exc), exc.details)
+        changes = payload.get('data', {})
+        if not isinstance(changes, dict):
+            _error(422, "INVALID_EVENT_DATA", "data должен быть объектом изменяемых полей")
+        previous_data = json.loads(ev['data_json'])
+        combined = {**{key:value for key,value in previous_data.items() if key != 'recordWarnings'}, **changes}
+        try:
+            data = validate_event_data(ev['type'], combined)
+        except Exception as exc:
+            _error(422, "INVALID_EVENT_DATA", str(exc))
+        if warnings:
+            data['recordWarnings'] = warnings
+        if target == ev['animal_id'] and day == ev['event_date'] and data == previous_data:
+            _error(422, "NO_CHANGES", "Сведения события не изменены")
+        now = datetime.now(timezone.utc).isoformat()
+        db.execute("""UPDATE events SET animal_id=?,event_date=?,raw_date=?,data_json=?,version=version+1,
+            updated_by=?,updated_at=? WHERE id=? AND version=?""",
+            (target,day,payload.get('date',ev['raw_date']),json.dumps(data,ensure_ascii=False),user['username'],now,event_id,ev['version']))
+        result = _save_event_revision(db, ev, event_id, 'correct_event', user, note)
+        result['warnings'] = warnings
+        return result
+
+
+@app.post('/api/events/{event_id}/cancel')
+def cancel_event(event_id: int, payload: dict = Body(...), user: dict = Depends(require_read)):
+    with connect() as db:
+        _begin_event_write(db)
+        ev, note = _event_for_change(db, event_id, user, payload)
+        if set(payload) - {'version','note'}:
+            _error(422, "INVALID_FIELDS", "Для отмены передайте только version и note")
+        now = datetime.now(timezone.utc).isoformat()
+        db.execute("""UPDATE events SET record_status='cancelled',version=version+1,updated_by=?,updated_at=?,cancellation_note=?
+            WHERE id=? AND version=?""", (user['username'],now,note,event_id,ev['version']))
+        return _save_event_revision(db, ev, event_id, 'cancel_event', user, note)
+
+
+@app.get('/api/events/{event_id}/history')
+def event_change_history(event_id: int, user: dict = Depends(require_read)):
+    with connect() as db:
+        ev = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+        if ev is None:
+            _error(404, "EVENT_NOT_FOUND", "Событие не найдено")
+        rows = db.execute('SELECT * FROM event_revisions WHERE event_id=? ORDER BY version', (event_id,)).fetchall()
+        return {'event':_format_event(ev,db), 'revisions':[
+            {'version':row['version'],'action':row['action'],'before':json.loads(row['before_json']),
+             'after':json.loads(row['after_json']),'changedBy':row['changed_by'], 'changedAt':row['changed_at'],'note':row['note']}
+            for row in rows]}
 
 
 def _validate_manual_date(raw: str):
@@ -1012,6 +1155,7 @@ def rebind_event(
     now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
+        _begin_event_write(db)
         target_animal_id = canonical_id(db, target_animal_id)
         if db.execute("SELECT 1 FROM animals WHERE id=?", (target_animal_id,)).fetchone() is None:
             _error(404, "ANIMAL_NOT_FOUND", "Целевое животное не найдено")
@@ -1020,6 +1164,10 @@ def rebind_event(
         if ev is None:
             _error(404, "EVENT_NOT_FOUND", "Событие не найдено")
 
+        if ev['record_status'] != 'active':
+            _error(409, 'EVENT_CANCELLED', 'Событие отменено')
+        if ev['source'] == 'manual':
+            _error(409, 'USE_EVENT_CORRECTION', 'Для ручного события используйте PATCH с version и основанием')
         old_animal_id = ev["animal_id"]
         # Preserve original created_by; record resolver in resolved_by and resolved_at
         db.execute(
@@ -1053,50 +1201,7 @@ def rebind_event(
         payload_h = compute_payload_hash(row_vals)
         raw_ref = str(row_vals.get("Инв. №") or row_vals.get("ИНЖ") or row_vals.get("Животное") or row_vals.get("Animal ID") or "")
 
-        # Find existing active decision to supersede
-        old_decision = db.execute(
-            """SELECT id FROM manual_event_resolutions
-               WHERE file_hash=? AND source_sheet=? AND source_row=? AND is_superseded=0
-               ORDER BY id DESC LIMIT 1""",
-            (file_hash, ev["source_sheet"], ev["source_row"]),
-        ).fetchone()
-
-        cur_dec = db.execute(
-            """INSERT INTO manual_event_resolutions
-               (file_hash, source_sheet, source_row, event_type, raw_date, raw_animal_ref,
-                payload_hash, target_animal_id, resolved_by, resolved_at, resolution_note, created_by,
-                is_superseded, superseded_by, superseded_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)""",
-            (
-                file_hash, ev["source_sheet"], ev["source_row"], ev["type"], ev["raw_date"],
-                raw_ref, payload_h, target_animal_id, user["username"], now, note, ev["created_by"],
-            ),
-        )
-        new_decision_id = cur_dec.lastrowid
-
-        if old_decision:
-            db.execute(
-                """UPDATE manual_event_resolutions
-                   SET is_superseded=1, superseded_by=?, superseded_at=?
-                   WHERE id=?""",
-                (new_decision_id, now, old_decision["id"]),
-            )
-
-        # Update application record for this direct manual rebind
-        if ev["source_row_id"]:
-            try:
-                db.execute(
-                    "DELETE FROM manual_event_resolution_applications WHERE target_source_row_id=?",
-                    (ev["source_row_id"],),
-                )
-                db.execute(
-                    """INSERT INTO manual_event_resolution_applications
-                       (decision_id, target_import_id, target_source_row_id, application_method, applied_at)
-                       VALUES (?, ?, ?, 'direct_manual', ?)""",
-                    (new_decision_id, ev["import_id"], ev["source_row_id"], now),
-                )
-            except Exception:
-                pass
+        save_resolution(db, ev, file_hash, payload_h, raw_ref, target_animal_id, user, note, now)
 
         _audit(
             db, user, "rebind_event", "event", str(event_id),
@@ -1125,6 +1230,7 @@ def resolve_problem(
     now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
+        _begin_event_write(db)
         target_animal_id = canonical_id(db, target_animal_id)
         prob = db.execute("SELECT * FROM problems WHERE id=?", (problem_id,)).fetchone()
         if prob is None:
@@ -1137,13 +1243,17 @@ def resolve_problem(
 
             # If this problem refers to a source row of an event, rebind that event
             ev = db.execute(
-                """SELECT id, type, raw_date, created_by, data_json, import_id, source_sheet, source_row, source_row_id
+                """SELECT *
                    FROM events
                    WHERE import_id=? AND source_sheet=? AND source_row=?
                    LIMIT 1""",
                 (prob["import_id"], prob["source_sheet"], prob["source_row"]),
             ).fetchone()
             if ev:
+                if ev['record_status'] != 'active':
+                    _error(409, 'EVENT_CANCELLED', 'Событие отменено')
+                if ev['source'] == 'manual':
+                    _error(409, 'USE_EVENT_CORRECTION', 'Для ручного события используйте PATCH с version и основанием')
                 rebound_event_id = ev["id"]
                 db.execute(
                     """UPDATE events
@@ -1162,48 +1272,7 @@ def resolve_problem(
                 payload_h = compute_payload_hash(row_vals)
                 raw_ref = str(row_vals.get("Инв. №") or row_vals.get("ИНЖ") or row_vals.get("Животное") or row_vals.get("Animal ID") or "")
 
-                old_decision = db.execute(
-                    """SELECT id FROM manual_event_resolutions
-                       WHERE file_hash=? AND source_sheet=? AND source_row=? AND is_superseded=0
-                       ORDER BY id DESC LIMIT 1""",
-                    (file_hash, ev["source_sheet"], ev["source_row"]),
-                ).fetchone()
-
-                cur_dec = db.execute(
-                    """INSERT INTO manual_event_resolutions
-                       (file_hash, source_sheet, source_row, event_type, raw_date, raw_animal_ref,
-                        payload_hash, target_animal_id, resolved_by, resolved_at, resolution_note, created_by,
-                        is_superseded, superseded_by, superseded_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)""",
-                    (
-                        file_hash, ev["source_sheet"], ev["source_row"], ev["type"], ev["raw_date"],
-                        raw_ref, payload_h, target_animal_id, user["username"], now, note, ev["created_by"],
-                    ),
-                )
-                new_decision_id = cur_dec.lastrowid
-
-                if old_decision:
-                    db.execute(
-                        """UPDATE manual_event_resolutions
-                           SET is_superseded=1, superseded_by=?, superseded_at=?
-                           WHERE id=?""",
-                        (new_decision_id, now, old_decision["id"]),
-                    )
-
-                if ev["source_row_id"]:
-                    try:
-                        db.execute(
-                            "DELETE FROM manual_event_resolution_applications WHERE target_source_row_id=?",
-                            (ev["source_row_id"],),
-                        )
-                        db.execute(
-                            """INSERT INTO manual_event_resolution_applications
-                               (decision_id, target_import_id, target_source_row_id, application_method, applied_at)
-                               VALUES (?, ?, ?, 'direct_manual', ?)""",
-                            (new_decision_id, ev["import_id"], ev["source_row_id"], now),
-                        )
-                    except Exception:
-                        pass
+                save_resolution(db, ev, file_hash, payload_h, raw_ref, target_animal_id, user, note, now)
 
         final_animal_id = target_animal_id or prob["animal_id"]
         db.execute(
