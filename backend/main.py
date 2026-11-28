@@ -1,4 +1,4 @@
-﻿"""
+"""
 main.py вЂ” BoviD FastAPI backend (v2).
 
 Authentication
@@ -44,7 +44,8 @@ from fastapi.responses import JSONResponse
 from db import connect, init_db
 from farm_time import cutoff_date
 from idempotency import operation_identity
-from event_rules import validate_manual_fact, EventRuleError
+from event_rules import validate_manual_fact, validate_treatment_timing, EventRuleError
+from milk_restrictions import reference_time, animal_restrictions, STATUSES as MILK_RESTRICTION_STATUSES
 from manual_resolutions import save_resolution
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
@@ -917,6 +918,11 @@ def create_event(
         except Exception as exc:
             _error(422, "INVALID_EVENT_DATA", str(exc))
 
+        if event_type == 'treatment':
+            try:
+                validate_treatment_timing(validated_data, date_iso)
+            except EventRuleError as exc:
+                _error(exc.status, exc.code, str(exc), exc.details)
         if record_warnings:
             validated_data['recordWarnings'] = record_warnings
         now = datetime.now(timezone.utc).isoformat()
@@ -1026,6 +1032,11 @@ def correct_event(event_id: int, payload: dict = Body(...), user: dict = Depends
             data = validate_event_data(ev['type'], combined)
         except Exception as exc:
             _error(422, "INVALID_EVENT_DATA", str(exc))
+        if ev['type'] == 'treatment':
+            try:
+                validate_treatment_timing(data, day)
+            except EventRuleError as exc:
+                _error(exc.status, exc.code, str(exc), exc.details)
         if warnings:
             data['recordWarnings'] = warnings
         if target == ev['animal_id'] and day == ev['event_date'] and data == previous_data:
@@ -1435,6 +1446,144 @@ def list_source_rows(
             "limit": limit,
             "offset": offset,
         }
+
+
+# Recorded milk restrictions: an operational warning, never milk certification.
+def _milk_at(value):
+    try:
+        return reference_time(value)
+    except (ValueError, TypeError, OverflowError):
+        _error(422,'INVALID_REFERENCE_TIME','at должен быть датой и временем ISO 8601 с часовым поясом')
+
+
+def _milk_treatment_rows(db, iid, at, animal_id=None):
+    sql = """SELECT * FROM events WHERE (import_id=? OR source='manual') AND type='treatment'
+        AND record_status='active' AND resolution_status='resolved' AND animal_id IS NOT NULL
+        AND (event_date<=? OR event_date IS NULL OR event_date='')"""
+    params = [iid, at.date().isoformat()]
+    if animal_id is not None:
+        sql += ' AND animal_id=?'
+        params.append(animal_id)
+    sql += ' ORDER BY event_date DESC,id DESC'
+    events = [dict(row) for row in db.execute(sql,params).fetchall()]
+    reviews = {row['event_id']:row for row in db.execute('''SELECT r.*, a.decision_id current_decision_id FROM milk_treatment_reviews r
+        JOIN (SELECT event_id, MAX(revision) revision FROM milk_treatment_reviews GROUP BY event_id) latest
+        ON latest.event_id=r.event_id AND latest.revision=r.revision
+        JOIN events e ON e.id=r.event_id
+        LEFT JOIN manual_event_resolution_applications a ON a.target_source_row_id=e.source_row_id
+        WHERE e.import_id=?''',(iid,))}
+    for event in events:
+        review = reviews.get(event['id'])
+        event['_milk_review_version'] = review['revision'] if review else 0
+        if review and review['event_version']==event['version'] and review['animal_id']==event['animal_id'] and review['binding_decision_id']==review['current_decision_id']:
+            data = json.loads(event['data_json'])
+            for key in ('milk_withhold_days','last_administration_at','treatment_completed','milk_restriction_until','withdrawal_note'):
+                data.pop(key,None)
+            data.update(json.loads(review['data_json']))
+            event['data_json'] = json.dumps(data,ensure_ascii=False)
+            event['_milk_review'] = {'id':review['id'],'revision':review['revision'],
+                'reviewedBy':review['reviewed_by'],'reviewedAt':review['reviewed_at']}
+    return events
+
+
+@app.get('/api/milk-restrictions')
+def milk_restriction_list(
+    at: str | None = Query(None), import_id: str | None = Query(None),
+    status: str | None = Query(None), search: str | None = Query(None), group: str | None = Query(None),
+    include_exited: bool = Query(False), limit: int = Query(50,ge=1,le=500), offset: int = Query(0,ge=0),
+    user: dict = Depends(require_read),
+):
+    moment = _milk_at(at)
+    if status is not None and status not in MILK_RESTRICTION_STATUSES:
+        _error(422,'INVALID_MILK_STATUS','Допустимы restricted, needs_review, no_recorded_restriction')
+    with connect() as db:
+        iid = import_id or _current_import_id(db)
+        patients = _herd_items(db,iid,moment.date().isoformat(),search) if iid else []
+        if not include_exited:
+            patients = [a for a in patients if a['statusCategory']!='exited']
+        if group is not None:
+            patients = [a for a in patients if a['currentGroup']==group]
+        treatments = {}
+        for ev in _milk_treatment_rows(db,iid,moment) if iid else []:
+            treatments.setdefault(ev['animal_id'],[]).append(ev)
+        items = [{**animal, 'animalStatus':animal['status'], **animal_restrictions(treatments.get(animal['id'],[]),moment)} for animal in patients]
+        # Status is a milk restriction state; keep the herd's state separately.
+        counts = {key:sum(a['status']==key for a in items) for key in MILK_RESTRICTION_STATUSES}
+        if status:
+            items = [a for a in items if a['status']==status]
+        unassigned = db.execute("""SELECT COUNT(*) FROM events WHERE import_id=? AND type='treatment'
+            AND record_status='active' AND (resolution_status!='resolved' OR animal_id IS NULL)
+            AND (event_date<=? OR event_date IS NULL OR event_date='')""",(iid,moment.date().isoformat())).fetchone()[0]
+        return {'items':items[offset:offset+limit], 'total':len(items), 'limit':limit, 'offset':offset,
+            'counts':counts, 'importId':iid, 'at':moment.isoformat(), 'timezone':'UTC+5',
+            'unassignedTreatments':unassigned, 'isSafetyCertification':False}
+
+
+@app.post('/api/events/{event_id}/milk-review')
+def review_milk_treatment(event_id: int, payload: dict = Body(...), user: dict = Depends(require_permission('treatment'))):
+    """Append a vet's clarification; never rewrite an imported treatment."""
+    fields = {'milk_withhold_days','last_administration_at','treatment_completed','milk_restriction_until','withdrawal_note'}
+    if set(payload) - fields - {'eventVersion','reviewVersion'}:
+        _error(422,'INVALID_FIELDS','Допустимы только реквизиты проверки ограничения и версии')
+    for key,minimum in [('eventVersion',1),('reviewVersion',0)]:
+        value = payload.get(key)
+        if isinstance(value,bool) or not isinstance(value,int) or value < minimum:
+            _error(422,'VERSION_REQUIRED','Передайте eventVersion и reviewVersion (0 для первой проверки)')
+    with connect() as db:
+        _begin_event_write(db)
+        event = db.execute('SELECT * FROM events WHERE id=?',(event_id,)).fetchone()
+        if event is None:
+            _error(404,'EVENT_NOT_FOUND','Событие не найдено')
+        if event['type']!='treatment' or event['source']=='manual':
+            _error(409,'USE_EVENT_CORRECTION','Для ручного лечения используйте исправление события; проверка предназначена для ветжурнала Excel')
+        if event['record_status']!='active' or event['resolution_status']!='resolved' or not event['animal_id']:
+            _error(409,'TREATMENT_NOT_RESOLVED','Сначала подтвердите привязку активного лечения к животному')
+        if event['import_id']!=_current_import_id(db):
+            _error(409,'STALE_IMPORT','Проверять можно запись текущего импорта')
+        previous = db.execute('SELECT * FROM milk_treatment_reviews WHERE event_id=? ORDER BY revision DESC LIMIT 1',(event_id,)).fetchone()
+        revision = previous['revision'] if previous else 0
+        if event['version']!=payload['eventVersion'] or revision!=payload['reviewVersion']:
+            _error(409,'MILK_REVIEW_VERSION_CONFLICT','Запись изменилась; обновите данные',{'eventVersion':event['version'],'reviewVersion':revision})
+        if not event['event_date']:
+            _error(409,'TREATMENT_DATE_UNKNOWN','Сначала уточните дату лечения в первоисточнике')
+        from milk_restrictions import waiting_days
+        original = json.loads(event['data_json'])
+        facts = {key:payload[key] for key in fields if key in payload}
+        if 'milk_withhold_days' not in facts:
+            facts['milk_withhold_days'] = waiting_days(original)
+        try:
+            validated = validate_event_data('treatment',{'diagnosis':'Проверка ограничения',**facts})
+            if not validated.get('withdrawal_note','').strip() or 'treatment_completed' not in validated:
+                _error(422,'CONFIRMATION_REQUIRED','Укажите основание и завершено ли лечение')
+            validate_treatment_timing(validated,event['event_date'])
+        except EventRuleError as exc:
+            _error(exc.status,exc.code,str(exc),exc.details)
+        except ValueError as exc:
+            _error(422,'INVALID_EVENT_DATA',str(exc))
+        confirmed = {key:validated[key] for key in fields if key in validated}
+        binding = db.execute('SELECT decision_id FROM manual_event_resolution_applications WHERE target_source_row_id=?',(event['source_row_id'],)).fetchone()
+        now = datetime.now(timezone.utc).isoformat()
+        cur = db.execute('''INSERT INTO milk_treatment_reviews
+            (event_id,revision,event_version,animal_id,binding_decision_id,data_json,reviewed_by,reviewed_at)
+            VALUES(?,?,?,?,?,?,?,?)''',(event_id,revision+1,event['version'],event['animal_id'],binding[0] if binding else None,
+                json.dumps(confirmed,ensure_ascii=False),user['username'],now))
+        result = {'id':cur.lastrowid,'eventId':event_id,'eventVersion':event['version'],
+            'reviewVersion':revision+1,'animalId':event['animal_id'],'data':confirmed,'reviewedBy':user['username'],'reviewedAt':now}
+        _audit(db,user,'milk_treatment_review','event',str(event_id),result)
+        return result
+
+
+@app.get('/api/animals/{animal_id}/milk-restrictions')
+def animal_milk_restrictions(animal_id: str, at: str | None = Query(None), import_id: str | None = Query(None), user: dict = Depends(require_read)):
+    moment = _milk_at(at)
+    with connect() as db:
+        if import_id is None:
+            animal_id = canonical_id(db,animal_id)
+        iid = import_id or _current_import_id(db)
+        if db.execute('SELECT 1 FROM animal_snapshots WHERE animal_id=? AND import_id=?',(animal_id,iid)).fetchone() is None:
+            _error(404,'ANIMAL_NOT_FOUND','Животное отсутствует в выбранном реестре')
+        return {'animalId':animal_id, 'importId':iid, 'at':moment.isoformat(),'timezone':'UTC+5',
+            'isSafetyCertification':False, **animal_restrictions(_milk_treatment_rows(db,iid,moment,animal_id),moment)}
 
 
 # ---------------------------------------------------------------------------

@@ -126,6 +126,34 @@ class TreatmentEventData(BaseModel):
     duration_days: int | None = None
     milk_withhold_days: float | None = None
     veterinarian: str | None = None
+    last_administration_at: datetime | None = None
+    treatment_completed: bool | None = None
+    milk_restriction_until: datetime | None = None
+    withdrawal_note: str | None = None
+
+    @field_validator('last_administration_at', 'milk_restriction_until', mode='before')
+    @classmethod
+    def check_aware_timestamp(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, (str, datetime)):
+            raise ValueError('Укажите дату и время ISO 8601 с часовым поясом')
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else value
+        except ValueError as exc:
+            raise ValueError('Укажите дату и время ISO 8601 с часовым поясом') from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError('Часовой пояс обязателен; для фермы используйте +05:00')
+        return parsed
+
+    @model_validator(mode='after')
+    def check_withdrawal_confirmation(self):
+        if self.last_administration_at is not None or self.milk_restriction_until is not None or self.treatment_completed is not None:
+            if not self.withdrawal_note or not self.withdrawal_note.strip():
+                raise ValueError('Укажите основание сведений об ограничении по молоку')
+        if self.treatment_completed is True and self.last_administration_at is None and self.milk_restriction_until is None:
+            raise ValueError('Для завершённого лечения укажите фактическое последнее введение или подтверждённый срок ограничения')
+        return self
 
     @field_validator("diagnosis", mode="before")
     @classmethod
@@ -234,4 +262,4 @@ def validate_event_data(event_type: str, data: dict) -> dict:
             normalized["dim"] = normalized["DIM"]
 
     model = validator.model_validate(normalized)
-    return model.model_dump(exclude_none=True)
+    return model.model_dump(exclude_none=True, mode='json')

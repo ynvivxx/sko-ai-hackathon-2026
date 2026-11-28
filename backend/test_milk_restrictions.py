@@ -1,0 +1,178 @@
+"""Milk withdrawal contracts against an isolated database; never clinical inference."""
+import gc
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+import db
+import main
+from importer import import_workbook
+from test_passport_ui import fixture
+
+
+class MilkRestrictions(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='bovid_milk_')
+        self.original = db.DB_PATH
+        db.DB_PATH = Path(self.temp.name)/'test.db'
+        db.init_db()
+        self.path = Path(self.temp.name)/'animals.xlsx'
+        fixture(self.path)
+        book = load_workbook(self.path)
+        sheet = book['Ветжурнал']
+        sheet.delete_rows(1,sheet.max_row)
+        sheet.append(['Дата','Животное','Диагноз','Препарат','Курс, дн.','Ожидание по молоку, дн.'])
+        sheet.append(['2022-01-01','1001','Осмотр','Записанный препарат',3,5])
+        sheet.append(['2022-01-01','9999','Осмотр','Препарат',3,5])
+        book.save(self.path);book.close()
+        self.iid = import_workbook(self.path)
+        self.client = TestClient(main.app)
+        self.roles = {}
+        for name,password in [('veterinarian','vet123'),('operator','operator123'),('zootechnician','zootech123'),('manager','manager123')]:
+            response = self.client.post('/api/auth/login',json={'username':name,'password':password})
+            self.roles[name] = {'Authorization':'Bearer '+response.json()['token']}
+        self.vet = self.roles['veterinarian']
+        self.animal = self.client.get('/api/animals?search=1001',headers=self.vet).json()['items'][0]['id']
+        with db.connect() as conn:
+            self.legacy = conn.execute("SELECT id FROM events WHERE import_id=? AND type='treatment' AND animal_id=?",(self.iid,self.animal)).fetchone()[0]
+
+    def tearDown(self):
+        self.client.close();db.DB_PATH=self.original;gc.collect();self.temp.cleanup()
+
+    def facts(self,**changes):
+        return {'treatment_completed':True,'last_administration_at':'2022-01-03T10:00:00+05:00',
+            'milk_withhold_days':5,'withdrawal_note':'Проверена запись фактического введения',**changes}
+
+    def review(self,**changes):
+        return self.client.post(f'/api/events/{self.legacy}/milk-review',headers=self.vet,
+            json={'eventVersion':1,'reviewVersion':0,**self.facts(),**changes})
+
+    def state(self,at='2022-01-07T10:00:00+05:00'):
+        response = self.client.get(f'/api/animals/{self.animal}/milk-restrictions',headers=self.vet,params={'at':at})
+        self.assertEqual(response.status_code,200,response.text)
+        return response.json()
+
+    def create(self,**changes):
+        return self.client.post('/api/events',headers=self.vet,json={'type':'treatment','animalId':self.animal,
+            'date':'2022-01-02','diagnosis':'Лечение',**self.facts(),**changes})
+
+    def test_legacy_never_infers_last_dose_from_course(self):
+        result=self.state('2026-01-01T00:00:00+05:00')
+        self.assertEqual(result['status'],'needs_review')
+        self.assertEqual(result['treatments'][0]['reason'],'LEGACY_TREATMENT_REQUIRES_REVIEW')
+        self.assertFalse(result['isSafetyCertification'])
+
+    def test_review_boundary_timezone_and_source_unchanged(self):
+        with db.connect() as conn:
+            before=dict(conn.execute('SELECT * FROM events WHERE id=?',(self.legacy,)).fetchone())
+        response=self.review();self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.state()['status'],'restricted')
+        # Jan 8, 10:00 UTC+5 == 05:00 UTC: exact end is no longer restricted.
+        result=self.state('2022-01-08T05:00:00Z')
+        self.assertEqual(result['status'],'no_recorded_restriction')
+        self.assertEqual(result['treatments'][0]['review']['reviewedBy'],'veterinarian')
+        with db.connect() as conn:
+            self.assertEqual(before,dict(conn.execute('SELECT * FROM events WHERE id=?',(self.legacy,)).fetchone()))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='milk_treatment_review'").fetchone()[0],1)
+
+    def test_review_history_concurrency_and_persistence(self):
+        self.assertEqual(self.review().status_code,200)
+        self.assertEqual(self.review().status_code,409)
+        response=self.review(reviewVersion=1,milk_withhold_days=7)
+        self.assertEqual(response.status_code,200,response.text)
+        self.client.close();self.client=TestClient(main.app)
+        self.assertEqual(self.state('2022-01-09T00:00:00+05:00')['status'],'restricted')
+        with db.connect() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM milk_treatment_reviews').fetchone()[0],2)
+
+    def test_unfinished_treatment_never_expires_automatically(self):
+        response=self.review(treatment_completed=False,last_administration_at=None)
+        self.assertEqual(response.status_code,200,response.text)
+        result=self.state('2026-01-01T00:00:00+05:00')
+        self.assertEqual(result['status'],'restricted');self.assertIsNone(result['until'])
+
+    def test_zero_is_known_but_absent_period_is_not_zero(self):
+        self.assertEqual(self.review(milk_withhold_days=0).status_code,200)
+        self.assertEqual(self.state()['status'],'no_recorded_restriction')
+        result=self.create(milk_withhold_days=None)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(self.state()['status'],'needs_review')
+
+    def test_multiple_treatments_unknown_and_cancelled(self):
+        first=self.create();self.assertEqual(first.status_code,200,first.text)
+        result=self.state();self.assertEqual(result['status'],'restricted');self.assertTrue(result['hasUncertainty'])
+        self.assertEqual(self.review(milk_withhold_days=0).status_code,200)
+        second=self.create(milk_withhold_days=7).json()
+        self.assertEqual(self.state()['until'],'2022-01-10T10:00:00+05:00')
+        response=self.client.post(f"/api/events/{second['id']}/cancel",headers=self.vet,json={'version':1,'note':'Ошибочное лечение'})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.state()['until'],'2022-01-08T10:00:00+05:00')
+        response=self.client.patch(f"/api/events/{first.json()['id']}",headers=self.vet,
+            json={'version':1,'note':'Уточнён срок','data':{'milk_withhold_days':6}})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.state()['until'],'2022-01-09T10:00:00+05:00')
+
+    def test_server_rejects_unsafe_or_ambiguous_confirmation(self):
+        for changes in [{'last_administration_at':'2022-01-03T10:00:00'},
+            {'last_administration_at':'2099-01-01T10:00:00+05:00'},
+            {'last_administration_at':'2021-01-01T10:00:00+05:00'},
+            {'milk_restriction_until':'2022-01-04T10:00:00+05:00'},
+            {'withdrawal_note':''},{'milk_withhold_days':-1}]:
+            response=self.review(**changes)
+            self.assertEqual(response.status_code,422,response.text)
+        self.assertEqual(self.client.get('/api/milk-restrictions',headers=self.vet,params={'at':'2022-01-07'}).status_code,422)
+        self.assertEqual(self.client.get('/api/milk-restrictions',headers=self.vet,params={'status':'safe'}).status_code,422)
+
+    def test_roles_read_and_write(self):
+        for role,headers in self.roles.items():
+            self.assertEqual(self.client.get('/api/milk-restrictions',headers=headers).status_code,200)
+            if role!='veterinarian':
+                response=self.client.post(f'/api/events/{self.legacy}/milk-review',headers=headers,json={'eventVersion':1,'reviewVersion':0,**self.facts()})
+                self.assertEqual(response.status_code,403,response.text)
+        self.assertEqual(self.client.get('/api/milk-restrictions').status_code,401)
+
+    def test_list_counts_scope_and_unassigned_warning(self):
+        response=self.client.get('/api/milk-restrictions',headers=self.vet,params={'at':'2022-01-07T10:00:00+05:00','limit':1})
+        self.assertEqual(response.status_code,200,response.text)
+        result=response.json()
+        self.assertEqual(result['total'],1);self.assertEqual(result['counts']['needs_review'],1)
+        self.assertEqual(result['unassignedTreatments'],1)
+        self.assertIn('animalStatus',result['items'][0])
+        response=self.client.get('/api/milk-restrictions',headers=self.vet,params={'include_exited':'true','status':'no_recorded_restriction'})
+        self.assertEqual(response.json()['total'],1)
+        self.assertEqual(sum(response.json()['counts'].values()),2)
+
+    def test_future_treatments_do_not_affect_prior_date(self):
+        self.assertEqual(self.state('2021-12-31T23:59:59+05:00')['treatmentCount'],0)
+
+    def test_review_audit_failure_rolls_back(self):
+        with patch('main._audit',side_effect=RuntimeError('audit unavailable')):
+            with self.assertRaises(RuntimeError):self.review()
+        with db.connect() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM milk_treatment_reviews').fetchone()[0],0)
+
+    def test_reimport_does_not_silently_transfer_medical_confirmation(self):
+        self.assertEqual(self.review(milk_withhold_days=0).status_code,200)
+        import_workbook(self.path,reprocess=True)
+        self.assertEqual(self.state()['status'],'needs_review')
+        self.assertEqual(self.review(reviewVersion=1).status_code,409)
+
+    def test_rebind_invalidates_previous_review_even_when_returning_to_same_animal(self):
+        self.assertEqual(self.review(milk_withhold_days=0).status_code,200)
+        other=self.client.get('/api/animals?search=2003',headers=self.vet).json()['items'][0]['id']
+        for target in (other,self.animal):
+            response=self.client.post(f'/api/events/{self.legacy}/rebind',headers=self.roles['zootechnician'],
+                json={'animalId':target,'note':'Уточнена идентификация'})
+            self.assertEqual(response.status_code,200,response.text)
+        result=self.state()
+        self.assertEqual(result['status'],'needs_review')
+        self.assertEqual(result['treatments'][0]['reviewVersion'],1)
+        self.assertEqual(self.review(reviewVersion=1,milk_withhold_days=0).status_code,200)
+        self.assertEqual(self.state()['status'],'no_recorded_restriction')
+
+
+if __name__=='__main__':unittest.main()

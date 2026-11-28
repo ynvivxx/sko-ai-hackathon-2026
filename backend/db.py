@@ -159,6 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_events_animal   ON events(animal_id);
 CREATE INDEX IF NOT EXISTS idx_events_import   ON events(import_id);
 CREATE INDEX IF NOT EXISTS idx_events_type     ON events(import_id, type);
 CREATE INDEX IF NOT EXISTS idx_events_date     ON events(animal_id, event_date);
+CREATE INDEX IF NOT EXISTS idx_events_manual_source ON events(source) WHERE source='manual';
 
 CREATE TABLE IF NOT EXISTS event_revisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +175,19 @@ CREATE TABLE IF NOT EXISTS event_revisions (
 );
 
 -- ── Bulls ─────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS milk_treatment_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    revision INTEGER NOT NULL,
+    event_version INTEGER NOT NULL,
+    animal_id TEXT NOT NULL REFERENCES animals(id),
+    binding_decision_id INTEGER,
+    data_json TEXT NOT NULL,
+    reviewed_by TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL,
+    UNIQUE(event_id, revision)
+);
+
 CREATE TABLE IF NOT EXISTS bulls (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     import_id TEXT NOT NULL,

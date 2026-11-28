@@ -2,12 +2,31 @@
 from farm_time import cutoff_date
 from importer import normalize_date, classify_status
 from passport_fields import corrected_snapshot
+from datetime import datetime, timedelta
+from farm_time import FARM_TIMEZONE
+from milk_restrictions import parse_recorded_time
 
 
 class EventRuleError(ValueError):
     def __init__(self, status, code, message, details=None):
         super().__init__(message)
         self.status, self.code, self.details = status, code, details
+
+
+def validate_treatment_timing(data, event_date):
+    last = parse_recorded_time(data.get('last_administration_at'))
+    end = parse_recorded_time(data.get('milk_restriction_until'))
+    if last:
+        if last > datetime.now(FARM_TIMEZONE):
+            raise EventRuleError(422,'FUTURE_ADMINISTRATION','Фактическое введение препарата не может быть в будущем')
+        if last.astimezone(FARM_TIMEZONE).date().isoformat() < event_date:
+            raise EventRuleError(422,'ADMINISTRATION_BEFORE_TREATMENT','Последнее введение не может быть раньше даты записи лечения')
+    if end:
+        if end.astimezone(FARM_TIMEZONE).date().isoformat() < event_date or (last and end < last):
+            raise EventRuleError(422,'INVALID_WITHDRAWAL_END','Окончание ограничения не может быть раньше лечения или последнего введения')
+        period = data.get('milk_withhold_days')
+        if last is not None and period is not None and end < last + timedelta(days=period):
+            raise EventRuleError(422,'CONFLICTING_WITHDRAWAL_END','Указанный срок раньше окончания записанного периода ожидания от последнего введения')
 
 
 def validate_manual_fact(db, import_id, animal_id, raw_date, event_type, exclude_event_id=None):
