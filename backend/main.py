@@ -23,6 +23,8 @@ import tempfile
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from zipfile import BadZipFile
+from openpyxl.utils.exceptions import InvalidFileException
 from typing import Annotated
 
 from fastapi import (
@@ -39,6 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from db import connect, init_db
+from farm_time import cutoff_date
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
@@ -320,6 +323,15 @@ async def upload_import(
     if len(content) > 200 * 1024 * 1024:
         _error(413, "FILE_TOO_LARGE", "Файл превышает допустимый размер 200 МБ")
 
+    file_hash = hashlib.sha256(content).hexdigest()
+    db = connect()
+    try:
+        known_ids = {row[0] for row in db.execute(
+            "SELECT id FROM imports WHERE file_hash=? AND importer_ver=? AND status IN ('completed','partial')",
+            (file_hash, IMPORTER_VERSION))}
+    finally:
+        db.close()
+
     # Write to temp file and import — always cleaned up
     with tempfile.TemporaryDirectory() as tmpdir:
         # Use a fixed safe name, never the user-supplied filename as a path component
@@ -329,18 +341,22 @@ async def upload_import(
             import_id = import_workbook(safe_path, allow_partial=allow_partial, reprocess=reprocess)
         except ValueError as exc:
             _error(400, "MISSING_SHEETS", str(exc))
+        except (BadZipFile, InvalidFileException, EOFError):
+            _error(400, "INVALID_WORKBOOK", "Не удалось прочитать XLSX. Файл повреждён или не является книгой Excel.")
 
         # Store original filename
+        reused = import_id in known_ids
         with connect() as db:
-            db.execute(
-                "UPDATE imports SET file_name=? WHERE id=?",
-                (file.filename, import_id),
-            )
-            _audit(db, user, "import", "import", import_id)
+            if not reused:
+                db.execute(
+                    "UPDATE imports SET file_name=? WHERE id=?",
+                    (file.filename, import_id),
+                )
+            _audit(db, user, "import_reused" if reused else "import", "import", import_id)
 
     with connect() as db:
         row = db.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
-        return _format_import(row)
+        return {**_format_import(row), "reused": reused, "submittedFileName": file.filename}
 
 
 @app.get("/api/imports/{import_id}")
@@ -389,137 +405,126 @@ def _format_import(row) -> dict:
 # Herd summary
 # ---------------------------------------------------------------------------
 
+def _cutoff(as_of):
+    try:
+        return cutoff_date(as_of)
+    except (ValueError, TypeError):
+        _error(422, "INVALID_AS_OF", "Укажите действительную дату среза в формате YYYY-MM-DD")
+
+
+def _herd_items(db, iid, cutoff, search=None):
+    """Shared computed rows for counts and filtering, before pagination."""
+    sql = "SELECT * FROM animal_snapshots WHERE import_id=?"
+    params = [iid]
+    if search:
+        pattern = f"%{search}%"
+        sql += """ AND (inventory_number LIKE ? OR inj LIKE ? OR
+            COALESCE((SELECT value FROM animal_field_corrections c WHERE c.animal_id=animal_snapshots.animal_id AND field='name'),name) LIKE ?
+            OR animal_id IN (SELECT animal_id FROM animal_identifiers WHERE id_type IN ('inj','inventory','name') AND value LIKE ?))"""
+        params.extend([pattern] * 4)
+    sql += " ORDER BY inventory_number, id"
+    rows = db.execute(sql, params).fetchall()
+    open_ids = {r[0] for r in db.execute("SELECT DISTINCT animal_id FROM problems WHERE import_id=? AND resolved_at IS NULL AND animal_id IS NOT NULL", (iid,))}
+    history_ids = set()
+    if rows and len(rows) <= 100:
+        placeholders = ','.join('?' for _ in rows)
+        history_ids = {r[0] for r in db.execute(f"""SELECT DISTINCT animal_id FROM events
+            WHERE animal_id IN ({placeholders}) AND (import_id=? OR source='manual')
+            AND resolution_status='resolved' AND event_date IS NOT NULL AND event_date!='' AND event_date<=?""",
+            [row['animal_id'] for row in rows] + [iid, cutoff])}
+    items = []
+    event_map, correction_map = {}, {}
+    bulk = len(rows) > 100
+    if bulk:
+        for event in db.execute("""SELECT id,animal_id,type,event_date,
+            CASE WHEN type IN ('movement','exit') THEN data_json ELSE '{}' END AS data_json,
+            source,import_id,created_at FROM events
+            WHERE (import_id=? OR source='manual') AND resolution_status='resolved' AND animal_id IS NOT NULL""", (iid,)):
+            event_map.setdefault(event['animal_id'], []).append(event)
+            if event['event_date'] and event['event_date'] <= cutoff:
+                history_ids.add(event['animal_id'])
+        for correction in db.execute('SELECT * FROM animal_field_corrections'):
+            correction_map.setdefault(correction['animal_id'], []).append(correction)
+    for row in rows:
+        if bulk:
+            corrected = corrected_snapshot(db, row['animal_id'], row, as_of=cutoff, correction_rows=correction_map.get(row['animal_id'], []))
+            state = compute_animal_state(db, row['animal_id'], corrected, as_of=cutoff, import_id=iid,
+                event_rows=event_map.get(row['animal_id'], []), correction_rows=correction_map.get(row['animal_id'], []))
+            item = _format_animal_summary(corrected, precomputed_state=state)
+        else:
+            item = _format_animal_summary(row, db, as_of=cutoff, import_id=iid)
+        item['incomplete'] = bool(item['missing'])
+        item['needsReview'] = item['id'] in open_ids
+        item['withoutHistory'] = item['id'] not in history_ids
+        items.append(item)
+    if search:
+        items.sort(key=lambda item: 0 if item['inventoryNumber'] == search.strip() else 1 if item['inj'] == search.strip() else 2)
+    return items
+
+
+def _filter_herd(items, status=None, group=None, incomplete=None, needs_review=None, without_history=None):
+    return [item for item in items
+        if (not status or (item['statusCategory'] == status if status in ('active','exited','unknown') else status.casefold() in str(item['status']).casefold()))
+        and (group is None or item['currentGroup'] == group)
+        and (incomplete is None or item['incomplete'] == incomplete)
+        and (needs_review is None or item['needsReview'] == needs_review)
+        and (without_history is None or item['withoutHistory'] == without_history)]
+
+
 @app.get("/api/herd/summary")
-def herd_summary(
-    import_id: str | None = Query(None),
-    as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
-    user: dict = Depends(require_read),
-):
+def herd_summary(import_id: str | None = Query(None), as_of: str | None = Query(None), user: dict = Depends(require_read)):
+    cutoff = _cutoff(as_of)
     with connect() as db:
         iid = import_id or _current_import_id(db)
-        if iid is None:
-            return _empty_summary()
-
-        snapshots = db.execute(
-            "SELECT animal_id, status, current_group, missing_json FROM animal_snapshots WHERE import_id=?",
-            (iid,),
-        ).fetchall()
-
-        groups: dict[str, int] = {}
-        active = sold = unknown = 0
-        missing_counts: dict[str, int] = {}
-
-        for s in snapshots:
-            s = corrected_snapshot(db, s["animal_id"], s, as_of=as_of)
-            state = compute_animal_state(db, s["animal_id"], dict(s), as_of=as_of, import_id=iid)
-            group = state["currentGroup"] or "РќРµ СѓРєР°Р·Р°РЅР°"
-            groups[group] = groups.get(group, 0) + 1
-            cat = state["statusCategory"]
-            if cat == "active":
-                active += 1
-            elif cat == "exited":
-                sold += 1
-            else:
-                unknown += 1
-            for field in json.loads(s["missing_json"] or "[]"):
-                missing_counts[field] = missing_counts.get(field, 0) + 1
-
-        problems = db.execute(
-            "SELECT code, COUNT(*) AS cnt FROM problems WHERE import_id=? GROUP BY code",
-            (iid,),
-        ).fetchall()
-        attention = {p["code"]: p["cnt"] for p in problems}
-        attention.update(missing_counts)
-
-        imp = db.execute("SELECT imported_at FROM imports WHERE id=?", (iid,)).fetchone()
+        items = _herd_items(db, iid, cutoff) if iid else []
+        groups = sorted({item['currentGroup'] for item in items})
+        missing = {}
+        for item in items:
+            for field in item['missing']:
+                missing[field] = missing.get(field, 0) + 1
+        attention = {r['code']: r['cnt'] for r in db.execute('SELECT code,COUNT(*) AS cnt FROM problems WHERE import_id=? AND resolved_at IS NULL GROUP BY code', (iid,))}
+        attention.update(missing)
+        imp = db.execute('SELECT imported_at FROM imports WHERE id=?', (iid,)).fetchone()
         return {
-            "importId": iid,
-            "dataAsOf": imp["imported_at"] if imp else None,
-            "asOfDate": as_of or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "animals": {
-                "total": len(snapshots),
-                "active": active,
-                "exited": sold,
-                "unknown": unknown,
-            },
-            "groups": [
-                {"name": k, "count": v}
-                for k, v in sorted(groups.items())
-            ],
-            "attention": attention,
+            'importId': iid, 'dataAsOf': imp['imported_at'] if imp else None,
+            'asOfDate': cutoff, 'timezone': 'UTC+5',
+            'animals': {'total': len(items), **{status: len(_filter_herd(items, status=status)) for status in ('active','exited','unknown')},
+                'incomplete': len(_filter_herd(items, incomplete=True)),
+                'needsReview': len(_filter_herd(items, needs_review=True)),
+                'withoutHistory': len(_filter_herd(items, without_history=True))},
+            'groups': [{'name': group, 'count': len(_filter_herd(items, group=group))} for group in groups],
+            'attention': attention,
+            'unassignedEvents': db.execute("SELECT COUNT(*) FROM events WHERE import_id=? AND animal_id IS NULL", (iid,)).fetchone()[0],
         }
 
 
-def _empty_summary():
-    return {
-        "importId": None,
-        "dataAsOf": None,
-        "animals": {"total": 0, "active": 0, "exited": 0, "unknown": 0},
-        "groups": [],
-        "attention": {},
-    }
-
-
-# ---------------------------------------------------------------------------
-# Animals list
-# ---------------------------------------------------------------------------
-
 @app.get("/api/animals")
 def list_animals(
-    search: str | None = Query(None),
-    status: str | None = Query(None),
-    group: str | None = Query(None),
-    problem: str | None = Query(None),
-    import_id: str | None = Query(None),
-    as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    search: str | None = Query(None), status: str | None = Query(None),
+    group: str | None = Query(None), problem: str | None = Query(None),
+    import_id: str | None = Query(None), as_of: str | None = Query(None),
+    incomplete: bool | None = Query(None), needs_review: bool | None = Query(None),
+    without_history: bool | None = Query(None),
+    limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
 ):
+    cutoff = _cutoff(as_of)
     with connect() as db:
         iid = import_id or _current_import_id(db)
-        if iid is None:
-            return {"items": [], "total": 0, "limit": limit, "offset": offset}
-
-        sql = """
-            SELECT s.*, a.id AS animal_id
-            FROM animal_snapshots s
-            JOIN animals a ON a.id = s.animal_id
-            WHERE s.import_id=?
-        """
-        params: list = [iid]
-
-        if search:
-            pat = f"%{search}%"
-            sql += " AND (s.inventory_number LIKE ? OR s.inj LIKE ? OR COALESCE((SELECT value FROM animal_field_corrections WHERE animal_id=a.id AND field='name'),s.name) LIKE ? OR a.id IN (SELECT animal_id FROM animal_identifiers WHERE id_type IN ('inj','inventory','name') AND value LIKE ?))"
-            params.extend([pat, pat, pat, pat])
-        if status:
-            sql += " AND s.status LIKE ?"
-            params.append(f"%{status}%")
-        if group:
-            sql += " AND s.current_group LIKE ?"
-            params.append(f"%{group}%")
+        items = _herd_items(db, iid, cutoff, search) if iid else []
+        items = _filter_herd(items, status, group, incomplete, needs_review, without_history)
         if problem:
-            sql += (" AND a.id IN "
-                    "(SELECT animal_id FROM problems WHERE import_id=? AND code=?)")
-            params.extend([iid, problem])
-
-        if search:
-            sql += " ORDER BY CASE WHEN s.inventory_number=? THEN 0 WHEN s.inj=? THEN 1 ELSE 2 END, s.inventory_number, s.id"
-            params.extend([search.strip(), search.strip()])
-        else:
-            sql += " ORDER BY s.inventory_number, s.id"
-        rows, total = _paginate(sql, params, limit, offset, db)
-
-        items = [_format_animal_summary(r, db, as_of=as_of, import_id=iid) for r in rows]
-        return {"items": items, "total": total, "limit": limit, "offset": offset}
+            ids = {r[0] for r in db.execute('SELECT DISTINCT animal_id FROM problems WHERE import_id=? AND code=?', (iid, problem))}
+            items = [item for item in items if item['id'] in ids]
+        return {'items': items[offset:offset+limit], 'total': len(items), 'limit': limit, 'offset': offset,
+                'asOfDate': cutoff, 'importId': iid}
 
 
-def _format_animal_summary(row, db=None, as_of=None, import_id=None) -> dict:
+def _format_animal_summary(row, db=None, as_of=None, import_id=None, precomputed_state=None) -> dict:
     if db is not None:
         row = corrected_snapshot(db, row["animal_id"], row, as_of=as_of)
-    if db is not None:
-        state = compute_animal_state(db, row["animal_id"], dict(row), as_of=as_of, import_id=import_id)
+    if db is not None or precomputed_state is not None:
+        state = precomputed_state if precomputed_state is not None else compute_animal_state(db, row["animal_id"], dict(row), as_of=as_of, import_id=import_id)
         status = state["status"]
         status_category = state["statusCategory"]
         current_group = state["currentGroup"]
@@ -552,6 +557,7 @@ def animal_detail(
     as_of: str | None = Query(None, description="Р”Р°С‚Р° СЃСЂРµР·Р° YYYY-MM-DD РґР»СЏ СЂР°СЃС‡С‘С‚Р° СЃРѕСЃС‚РѕСЏРЅРёСЏ"),
     user: dict = Depends(require_read),
 ):
+    as_of = _cutoff(as_of)
     with connect() as db:
         if import_id is None:
             animal_id = canonical_id(db, animal_id)
@@ -882,6 +888,9 @@ def list_problems(
     severity: str | None = Query(None),
     import_id: str | None = Query(None),
     animal_id: str | None = Query(None),
+    sheet: str | None = Query(None),
+    status: str | None = Query(None, pattern="^(open|resolved)$"),
+    reason: str | None = Query(None),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
@@ -907,6 +916,18 @@ def list_problems(
         if animal_id:
             sql += " AND animal_id=?"
             params.append(animal_id)
+        if status:
+            sql += " AND resolved_at IS " + ("NULL" if status == "open" else "NOT NULL")
+        groups = db.execute("""SELECT code, source_sheet, json_extract(details_json, '$.reason') AS reason, COUNT(*) AS count,
+            COUNT(DISTINCT COALESCE(json_extract(details_json, '$.injKey'),
+                json_extract(details_json, '$.invKey'), json_extract(details_json, '$.rawRef'))) AS reference_count
+            FROM (""" + sql + ") GROUP BY code, source_sheet, reason ORDER BY count DESC", params).fetchall()
+        if reason:
+            sql += " AND json_extract(details_json, '$.reason')=?"
+            params.append(reason)
+        if sheet:
+            sql += " AND source_sheet=?"
+            params.append(sheet)
         sql += " ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, id"
 
         rows, total = _paginate(sql, params, limit, offset, db)
@@ -915,6 +936,8 @@ def list_problems(
             "total": total,
             "limit": limit,
             "offset": offset,
+            "groups": [{"code": r["code"], "sheet": r["source_sheet"], "count": r["count"],
+                        "referenceCount": r["reference_count"], "reason": r["reason"]} for r in groups],
         }
 
 
@@ -1057,7 +1080,7 @@ def resolve_problem(
 
             # If this problem refers to a source row of an event, rebind that event
             ev = db.execute(
-                """SELECT id, type, raw_date, created_by, data_json, import_id, source_sheet, source_row
+                """SELECT id, type, raw_date, created_by, data_json, import_id, source_sheet, source_row, source_row_id
                    FROM events
                    WHERE import_id=? AND source_sheet=? AND source_row=?
                    LIMIT 1""",

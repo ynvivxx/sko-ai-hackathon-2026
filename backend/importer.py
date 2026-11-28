@@ -31,8 +31,9 @@ from openpyxl import load_workbook
 
 from db import connect
 from legacy_identity import canonical_id, reconcile_legacy_identities
+from numeric_metrics import normalize_number, validate_numeric_metrics
 
-IMPORTER_VERSION = "4"
+IMPORTER_VERSION = "6"
 
 # ---------------------------------------------------------------------------
 # Sheet → event-type mapping
@@ -82,7 +83,7 @@ def classify_status(raw: str | None) -> str:
 def compute_payload_hash(values: dict) -> str:
     cleaned = {}
     for k, v in values.items():
-        if k in ("candidateAnimalIds", "issueCodes", "resolvedBy", "resolutionNote"):
+        if k in ("candidateAnimalIds", "issueCodes", "resolvedBy", "resolutionNote", "normalizedNumbers", "numericIssues"):
             continue
         if v is None:
             continue
@@ -164,30 +165,6 @@ def normalize_date(value: Any) -> tuple[str | None, str | None, str]:
             return parsed.strftime("%Y-%m-%d"), raw, "normalized"
         except ValueError:
             pass
-    return None, raw, "invalid"
-
-
-def normalize_number(value: Any) -> tuple[float | None, str | None, str]:
-    """Return (float | None, raw_string | None, status).
-
-    status: 'normalized' | 'invalid' | 'missing'
-    """
-    if value is None:
-        return None, None, "missing"
-    if isinstance(value, bool):
-        return None, str(value), "invalid"
-    if isinstance(value, (int, float)):
-        f = float(value)
-        import math
-        if not math.isfinite(f):
-            return None, str(value), "invalid"
-        return f, str(value), "normalized"
-    raw = str(value).strip()
-    if not raw:
-        return None, None, "missing"
-    normalized = raw.replace("\u00a0", "").replace(" ", "").replace(",", ".")
-    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", normalized):
-        return float(normalized), raw, "normalized"
     return None, raw, "invalid"
 
 
@@ -338,6 +315,23 @@ def _lookup_by_id_type(db, id_type: str, value: str | None, import_id=None) -> l
     return candidates
 
 
+def normalized_inj(value):
+    """Ignore whitespace/case only; never repair a missing prefix or digits."""
+    return re.sub(r"\s+", "", str(value or "")).upper()
+
+
+def build_inj_index(db, import_id):
+    index = {}
+    scoped = db.execute("SELECT 1 FROM animal_snapshots WHERE import_id=? LIMIT 1", (import_id,)).fetchone()
+    query = "SELECT ai.value, ai.animal_id FROM animal_identifiers ai WHERE ai.id_type='inj'"
+    if scoped:
+        query += " AND EXISTS (SELECT 1 FROM animal_snapshots s WHERE s.animal_id=ai.animal_id AND s.import_id=?)"
+    for row in db.execute(query, (import_id,) if scoped else ()):
+        key = normalized_inj(row["value"])
+        index.setdefault(key, set()).add(canonical_id(db, row["animal_id"]))
+    return {key: sorted(ids) for key, ids in index.items()}
+
+
 def resolve_animal(
     db,
     import_id: str,
@@ -345,6 +339,7 @@ def resolve_animal(
     *,
     inventory_hint: Any = None,
     inj_hint: Any = None,
+    inj_index: dict | None = None,
 ) -> ResolutionResult:
     """
     Resolve a reference to an animal_id with structured result.
@@ -357,16 +352,29 @@ def resolve_animal(
     is_inv_name = False
 
     # Try parsing "1234 Кличка" pattern if inventory was not explicitly given
-    if not norm_inv and raw_ref:
+    if raw_ref and (not norm_inv or norm_inv == str(raw_ref).strip()):
         match = re.match(r"^(\d[\d.]*)\s+(.+)$", str(raw_ref).strip())
         if match:
             parsed_inv = normalize_key(match.group(1))
             if parsed_inv:
                 norm_inv = parsed_inv
                 is_inv_name = True
+        elif norm_inv and not re.fullmatch(r"\d+(?:\.\d+)?", norm_inv):
+            # A name in the mixed veterinary column is not a collar number.
+            norm_inv = None
 
-    inj_matches: list[str] = _lookup_by_id_type(db, "inj", norm_inj, import_id) if norm_inj else []
+    inj_index = build_inj_index(db, import_id) if inj_index is None else inj_index
+    inj_matches: list[str] = inj_index.get(normalized_inj(norm_inj), []) if norm_inj else []
     inv_matches: list[str] = _lookup_by_id_type(db, "inventory", norm_inv, import_id) if norm_inv else []
+
+    if len(inj_matches) > 1:
+        return ResolutionResult(None, "ambiguous", "inj", inj_matches, issue_codes=["AMBIGUOUS_REFERENCE"])
+    if norm_inj and not inj_matches and not norm_inv:
+        key = normalized_inj(norm_inj)
+        alternate = "KZ" + key if re.fullmatch(r"T\d{9}", key) else key[2:] if re.fullmatch(r"KZT\d{9}", key) else ""
+        suggestions = inj_index.get(alternate, [])
+        if suggestions:
+            return ResolutionResult(None, "unresolved", "inj", suggestions, issue_codes=["INCOMPLETE_INJ_PREFIX"])
 
     # Rule set:
     # 1. Both INJ and inventory provided
@@ -431,7 +439,7 @@ def resolve_animal(
     # 4. Only name or raw text
     if raw_ref and str(raw_ref).strip():
         name_str = str(raw_ref).strip()
-        name_matches = _lookup_by_id_type(db, "name", name_str)
+        name_matches = _lookup_by_id_type(db, "name", name_str, import_id)
         issue = "AMBIGUOUS_NAME" if len(name_matches) > 1 else "NAME_ONLY"
         return ResolutionResult(None, "unresolved", "name", name_matches, issue_codes=[issue])
 
@@ -518,6 +526,7 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
             "conflictEvents": 0,
             "invalidDates": 0,
             "invalidNumbers": 0,
+            "eventsWithInvalidNumbers": 0,
             "blankRowsSkipped": 0,
             "possibleDuplicates": 0,
         }
@@ -536,6 +545,8 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                 "blankSkipped": 0,
                 "accepted": 0,
                 "rejected": 0,
+                "invalidNumbers": 0,
+                "eventsWithInvalidNumbers": 0,
             }
             rows_gen = ws.iter_rows(values_only=True)
             raw_headers = next(rows_gen, None)
@@ -578,6 +589,9 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                         text(first(values, "Страна")),
                     ),
                 )
+                per_sheet['Быки']['accepted'] += 1
+                per_sheet['Быки']['processedRows'] = per_sheet['Быки'].get('processedRows', 0) + 1
+            per_sheet['Быки']['balanceOk'] = per_sheet['Быки']['sourceRows'] == per_sheet['Быки']['accepted']
 
         # ── Import Реестр ────────────────────────────────────────────────────
         if "Реестр" in wb.sheetnames:
@@ -859,6 +873,7 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
             },
         }
 
+        inj_index = build_inj_index(db, import_id)
         for sheet_name, spec in event_specs.items():
             if sheet_name not in wb.sheetnames:
                 continue
@@ -1024,6 +1039,7 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                         text(inv_raw),
                         inventory_hint=inv_key,
                         inj_hint=inj_key,
+                        inj_index=inj_index,
                     )
                     animal_id = resolve_res.animal_id
                     resolution = resolve_res.status
@@ -1033,11 +1049,14 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
 
                     if resolution == "conflict":
                         counts["conflictEvents"] += 1
+                        sh_counts['conflict'] = sh_counts.get('conflict', 0) + 1
                         prob_code = "INJ_INVENTORY_MISMATCH" if "INJ_INVENTORY_MISMATCH" in issue_codes else "IDENTITY_CONFLICT"
                         add_problem(
                             db, import_id, None, prob_code, "error",
                             "Конфликт идентификаторов",
-                            f"Строка {phys_row}: ИНЖ и инвентарный номер указывают на разных животных",
+                            ("ИНЖ не найден в реестре; инвентарный номер занят. Проверьте оба идентификатора"
+                             if prob_code == "INJ_INVENTORY_MISMATCH" else
+                             "ИНЖ и инвентарный номер указывают на разных животных"),
                             sheet_name, phys_row, sr_id,
                             {"inventoryKey": inv_key, "injKey": inj_key, "candidateAnimalIds": candidates},
                         )
@@ -1058,9 +1077,14 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                         add_problem(
                             db, import_id, None, "UNRESOLVED_REFERENCE", "warning",
                             "Не удалось сопоставить с животным",
-                            f"Строка {phys_row}: животное не найдено",
+                            ("Префикс ИНЖ в журнале и реестре отличается (T / KZT); возможное совпадение требует подтверждения"
+                             if "INCOMPLETE_INJ_PREFIX" in issue_codes else
+                             "Указана только кличка; автоматическая привязка запрещена"
+                             if method == "name" else "Идентификатор отсутствует в реестре этого импорта"),
                             sheet_name, phys_row, sr_id,
-                            {"rawRef": text(inv_raw), "injKey": inj_key, "invKey": inv_key, "candidateAnimalIds": candidates},
+                            {"rawRef": text(inv_raw), "injKey": inj_key, "invKey": inv_key,
+                             "method": method, "reason": issue_codes[0] if issue_codes else "UNRESOLVED_REFERENCE",
+                             "candidateAnimalIds": candidates},
                         )
                     elif resolution == "resolved":
                         if "SHARED_INVENTORY_NUMBER" in issue_codes:
@@ -1083,7 +1107,25 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                         {"rawDate": raw_date},
                     )
 
+                normalized_numbers, numeric_issues = validate_numeric_metrics(sheet_name, values)
+                counts["invalidNumbers"] += len(numeric_issues)
+                if numeric_issues:
+                    counts["eventsWithInvalidNumbers"] += 1
+                    sh_counts["eventsWithInvalidNumbers"] = sh_counts.get("eventsWithInvalidNumbers", 0) + 1
+                sh_counts["invalidNumbers"] = sh_counts.get("invalidNumbers", 0) + len(numeric_issues)
+                for issue in numeric_issues:
+                    add_problem(
+                        db, import_id, animal_id, "INVALID_NUMBER", "warning",
+                        "Числовой показатель требует проверки",
+                        f"Поле «{issue['field']}»: {issue['message']}. Исходное значение: «{issue['rawValue']}»",
+                        sheet_name, phys_row, sr_id, issue,
+                    )
+
                 event_payload = dict(values)
+                if normalized_numbers:
+                    event_payload["normalizedNumbers"] = normalized_numbers
+                if numeric_issues:
+                    event_payload["numericIssues"] = numeric_issues
                 if candidates:
                     event_payload["candidateAnimalIds"] = candidates
                 if issue_codes:

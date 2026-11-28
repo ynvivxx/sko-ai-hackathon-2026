@@ -6,6 +6,7 @@ import ImportPage from './pages/ImportPage'
 import AnimalsPage from './pages/AnimalsPage'
 import IssuesPage from './pages/IssuesPage'
 import EventsPage from './pages/EventsPage'
+import HerdPage from './pages/HerdPage'
 
 function ProtectedRoutes() {
   const { user, checking } = useAuth()
@@ -20,7 +21,8 @@ function ProtectedRoutes() {
   return (
     <Layout>
       <Routes>
-        <Route path="/" element={<ImportPage />} />
+        <Route path="/" element={<HerdPage />} />
+        <Route path="/imports" element={<ImportPage />} />
         <Route path="/animals" element={<AnimalsPage />} />
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/events" element={<EventsPage />} />

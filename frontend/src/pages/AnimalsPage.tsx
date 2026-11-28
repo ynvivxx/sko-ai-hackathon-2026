@@ -52,15 +52,15 @@ function SourceRowPanel({ sourceRowId, onClose }: { sourceRowId: string; onClose
 }
 
 
-function PassportPanel({ animalId }: { animalId: string }) {
+function PassportPanel({ animalId, asOf, importId }: { animalId: string; asOf?: string; importId?: string }) {
   const { user } = useAuth()
   const canEdit = user?.role === 'zootechnician'
   const [editing, setEditing] = useState(false)
   const [sourceRowId, setSourceRowId] = useState<string | null>(null)
   const [offset, setOffset] = useState(0)
   const [type, setType] = useState('')
-  const passportQuery = useQuery<AnimalPassport>({ queryKey: ['animal', animalId], queryFn: () => getAnimal(animalId) })
-  const eventsQuery = useQuery({ queryKey: ['animal-events', animalId, type, offset], queryFn: () => getAnimalEvents(animalId, { newest_first: true, limit: 30, offset, event_type: type || undefined }) })
+  const passportQuery = useQuery<AnimalPassport>({ queryKey: ['animal', animalId, asOf, importId], queryFn: () => getAnimal(animalId, {as_of:asOf, import_id:importId}) })
+  const eventsQuery = useQuery({ queryKey: ['animal-events', animalId, type, offset, importId], queryFn: () => getAnimalEvents(animalId, { newest_first: true, import_id:importId, limit: 30, offset, event_type: type || undefined }) })
   if (passportQuery.isLoading) return <p className="p-4 text-text-muted">Загрузка паспорта…</p>
   if (passportQuery.error) return <div className="panel p-4"><p role="alert" className="text-err-text">Не удалось получить паспорт: {passportQuery.error.message}</p><button className="btn-secondary mt-3" onClick={() => passportQuery.refetch()}>Повторить</button></div>
   const passport = passportQuery.data
@@ -93,6 +93,7 @@ function PassportPanel({ animalId }: { animalId: string }) {
       {missing.length > 0 && <div className="mt-4 rounded border border-warn-border bg-warn-bg p-3"><div className="font-medium text-warn-text">Есть пропуски в исходных сведениях</div><p className="text-sm mt-1">В реестре не указаны: {missing.map(code => FIELD_LABELS[code] ?? code).join(', ')}.</p>{canEdit && <button className="text-primary underline mt-2 text-sm" onClick={() => setEditing(true)}>Дополнить известные сведения</button>}</div>}
       {identity.conflicts && Object.keys(identity.conflicts).length > 0 && <div className="mt-3 border border-err-border bg-err-bg rounded p-3"><strong className="text-err-text">В источниках есть противоречия</strong>{Object.entries(identity.conflicts).map(([key, values]) => <p key={key} className="mt-1">{FIELD_LABELS[key] ?? key}: {values.map(String).join(' / ')}</p>)}</div>}
       {!!state.contradictions?.length && <div className="mt-3 text-warn-text text-sm">{state.contradictions.map((item, index) => <p key={index}>{item}</p>)}</div>}
+      {passport.problems.filter(problem => problem.code === 'INVALID_NUMBER').length > 0 && <div className="mt-3 border border-warn-border bg-warn-bg rounded p-3"><h3 className="font-medium text-warn-text">Проверьте числовые показатели в истории</h3>{passport.problems.filter(problem => problem.code === 'INVALID_NUMBER').map(problem => <div className="mt-2 text-sm" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-primary underline text-xs mt-1" onClick={() => setSourceRowId(String(problem.source.sourceRowId))}>Открыть исходную строку</button>}</div>)}</div>}
       {!!corrections.length && <details className="mt-3 text-xs text-text-secondary"><summary className="cursor-pointer">Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
     </section>
     <section className="panel overflow-hidden">
@@ -111,13 +112,22 @@ export default function AnimalsPage() {
   const selectedId = params.get('animalId')
   const offset = Math.max(0, Number(params.get('offset')) || 0)
   const [input, setInput] = useState(search)
-  const query = useQuery({ queryKey: ['animals', search, offset], queryFn: () => getAnimals({ search, limit: 30, offset }) })
+  const filters = {
+    as_of: params.get('as_of') || undefined, import_id: params.get('import_id') || undefined,
+    status: params.get('status') || undefined, group: params.get('group') ?? undefined,
+    incomplete: params.has('incomplete') ? params.get('incomplete') === 'true' : undefined,
+    needs_review: params.has('needs_review') ? params.get('needs_review') === 'true' : undefined,
+    without_history: params.has('without_history') ? params.get('without_history') === 'true' : undefined,
+  }
+  const filterNames = [filters.status && ({active:'В стаде',exited:'Выбыло',unknown:'Статус не определён'}[filters.status] ?? filters.status), filters.group && `Группа: ${filters.group}`, filters.incomplete && 'Неполные реквизиты', filters.needs_review && 'Открытые замечания', filters.without_history && 'Без подтверждённой истории'].filter(Boolean)
+  const query = useQuery({ queryKey: ['animals', search, offset, filters], queryFn: () => getAnimals({ ...filters, search, limit: 30, offset }) })
   const data = query.data
   return <div className="flex flex-col lg:flex-row gap-4 min-h-full">
     <section className="lg:w-72 xl:w-80 lg:shrink-0 min-w-0 space-y-3">
       <div><h1>Животные</h1><p className="text-xs text-text-secondary mt-1">Поиск по номеру, ИНЖ или кличке</p></div>
-      <form className="flex gap-2" onSubmit={e => { e.preventDefault(); setParams(input.trim() ? { search: input.trim() } : {}) }}><input aria-label="Номер, ИНЖ или кличка" className="input min-w-0" placeholder="Например, 1001" value={input} onChange={e => setInput(e.target.value)} /><button className="btn-primary">Найти</button></form>
-      {search && <div className="flex justify-between text-xs text-text-secondary"><span>Результаты: «{search}»</span><button className="text-primary" onClick={() => { setInput(''); setParams({}) }}>Сбросить</button></div>}
+      <form className="flex gap-2" onSubmit={e => { e.preventDefault(); const next = new URLSearchParams(params); next.delete('offset'); next.delete('animalId'); if (input.trim()) next.set('search', input.trim()); else next.delete('search'); setParams(next) }}><input aria-label="Номер, ИНЖ или кличка" className="input min-w-0" placeholder="Например, 1001" value={input} onChange={e => setInput(e.target.value)} /><button className="btn-primary">Найти</button></form>
+      {(filterNames.length > 0 || filters.as_of) && <div className="panel p-3 text-xs text-text-secondary space-y-2"><p>Срез: {filters.as_of ? dateLabel(filters.as_of) : dateLabel(data?.asOfDate ?? '')} · UTC+5</p>{filterNames.length > 0 && <p>{filterNames.join(' · ')}</p>}<button className="text-primary underline" onClick={() => { const next = new URLSearchParams(); if (filters.as_of) next.set('as_of', filters.as_of); if (filters.import_id) next.set('import_id', filters.import_id); setInput(''); setParams(next) }}>Сбросить фильтры</button></div>}
+      {search && <div className="flex justify-between text-xs text-text-secondary"><span>Результаты: «{search}»</span><button className="text-primary" onClick={() => { setInput(''); const next = new URLSearchParams(params); next.delete('search'); next.delete('offset'); next.delete('animalId'); setParams(next) }}>Сбросить</button></div>}
       <div className="panel overflow-hidden">
         {query.isLoading && <p className="p-3 text-text-muted">Поиск…</p>}
         {query.error && <div className="p-3"><p className="text-err-text">Не удалось загрузить список</p><button className="btn-secondary mt-2" onClick={() => query.refetch()}>Повторить</button></div>}
@@ -131,6 +141,6 @@ export default function AnimalsPage() {
       </div>
       {data && <div className="flex justify-between items-center text-xs text-text-secondary"><span>{data.total} результатов</span><div className="flex gap-2"><button aria-label="Предыдущая страница" className="btn-secondary" disabled={!offset} onClick={() => { const next = new URLSearchParams(params); next.set('offset', String(Math.max(0, offset - 30))); setParams(next) }}>←</button><button aria-label="Следующая страница" className="btn-secondary" disabled={offset + 30 >= data.total} onClick={() => { const next = new URLSearchParams(params); next.set('offset', String(offset + 30)); setParams(next) }}>→</button></div></div>}
     </section>
-    <section className="flex-1 min-w-0">{selectedId ? <PassportPanel key={selectedId} animalId={selectedId} /> : <div className="panel p-8 text-text-secondary"><h2 className="font-semibold text-text-primary mb-2">Откройте паспорт животного</h2><p>Найдите животное и выберите его в списке. Здесь появятся происхождение, текущее состояние и история.</p></div>}</section>
+    <section className="flex-1 min-w-0">{selectedId ? <PassportPanel key={`${selectedId}-${filters.as_of}-${filters.import_id}`} animalId={selectedId} asOf={filters.as_of ?? data?.asOfDate} importId={filters.import_id ?? data?.importId ?? undefined} /> : <div className="panel p-8 text-text-secondary"><h2 className="font-semibold text-text-primary mb-2">Откройте паспорт животного</h2><p>Найдите животное и выберите его в списке. Здесь появятся происхождение, текущее состояние и история.</p></div>}</section>
   </div>
 }

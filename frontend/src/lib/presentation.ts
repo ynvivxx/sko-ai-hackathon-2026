@@ -16,6 +16,9 @@ export function dateLabel(value: string | null | undefined): string {
 }
 export function eventFacts(event: EventItem): Array<[string, string]> {
   const data = event.data ?? {}
+  const numericIssues = (Array.isArray(data.numericIssues) ? data.numericIssues : []) as Array<{ field: string; rawValue: unknown }>
+  const numbers = data.normalizedNumbers && typeof data.normalizedNumbers === 'object'
+    ? data.normalizedNumbers as Record<string, number | null> : {}
   const fields: Record<string, Array<[string, string[], string?]>> = {
     movement: [['Из группы', ['from_group', 'Откуда', 'from']], ['В группу', ['to_group', 'Куда', 'to']], ['Причина', ['reason', 'Причина']]],
     treatment: [['Диагноз', ['diagnosis', 'Диагноз']], ['Препарат', ['drug', 'Препарат']], ['Доза', ['dose', 'Доза']], ['Курс', ['duration_days', 'Курс, дн.'], 'дн.'], ['Ожидание по молоку', ['milk_withhold_days', 'Ожидание по молоку, дн.'], 'дн.']],
@@ -26,7 +29,9 @@ export function eventFacts(event: EventItem): Array<[string, string]> {
     exit: [['Вид выбытия', ['exit_type', 'Вид выбытия']], ['Причина', ['reason', 'Причина']], ['Живой вес', ['live_weight_kg', 'Живой вес, кг'], 'кг']],
   }
   return (fields[event.type] ?? []).flatMap(([label, keys, unit]) => {
-    const value = keys.map(k => data[k]).find(v => v !== null && v !== undefined && String(v).trim() !== '')
+    const issue = numericIssues.find(item => keys.includes(item.field))
+    if (issue) return [[label, `Требует проверки: «${String(issue.rawValue).slice(0, 120)}»`] as [string, string]]
+    const value = keys.map(k => Object.hasOwn(numbers, k) ? numbers[k] : data[k]).find(v => v !== null && v !== undefined && String(v).trim() !== '')
     if (value === undefined) return []
     return [[label, `${String(value)}${unit ? ` ${unit}` : ''}`] as [string, string]]
   })

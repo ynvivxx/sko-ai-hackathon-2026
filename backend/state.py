@@ -14,6 +14,7 @@ import json
 from datetime import datetime, timezone, timedelta
 from importer import classify_status
 from passport_fields import corrected_snapshot
+from farm_time import cutoff_date as resolve_cutoff, FARM_TIMEZONE
 
 
 def compute_animal_state(
@@ -22,6 +23,8 @@ def compute_animal_state(
     base_snapshot: dict | None = None,
     as_of: str | None = None,
     import_id: str | None = None,
+    event_rows=None,
+    correction_rows=None,
 ) -> dict:
     """
     Compute current state of an animal up to `as_of` date.
@@ -29,16 +32,15 @@ def compute_animal_state(
     Parameters:
     - animal_id: UUID of the animal
     - base_snapshot: registry snapshot dict (from animal_snapshots)
-    - as_of: ISO cutoff date (YYYY-MM-DD). If None, defaults to current UTC date.
+    - as_of: ISO cutoff date (YYYY-MM-DD). If None, defaults to the farm's UTC+5 date.
     - import_id: optional scope of import. If provided, considers events from this import + manual events.
     """
     contradictions = []
-    farm_timezone = timezone(timedelta(hours=5))
-    today_iso = datetime.now(farm_timezone).strftime("%Y-%m-%d")
-    cutoff_date = as_of or today_iso
+    farm_timezone = FARM_TIMEZONE
+    cutoff_date = resolve_cutoff(as_of)
 
     # 1. Base values from registry snapshot if present
-    base_snapshot = corrected_snapshot(db, animal_id, base_snapshot, as_of=cutoff_date)
+    base_snapshot = corrected_snapshot(db, animal_id, base_snapshot, as_of=cutoff_date, correction_rows=correction_rows)
     base_group = base_snapshot.get("current_group") if base_snapshot else "Не указана"
     raw_status = base_snapshot.get("status") if base_snapshot else "Не указан"
     base_category = classify_status(raw_status)
@@ -59,7 +61,9 @@ def compute_animal_state(
         params.append(import_id)
 
     sql += " ORDER BY event_date ASC, id ASC"
-    events = db.execute(sql, params).fetchall()
+    events = db.execute(sql, params).fetchall() if event_rows is None else sorted(
+        [ev for ev in event_rows if ev['event_date'] and ev['event_date'] <= cutoff_date],
+        key=lambda ev: (ev['event_date'], ev['id']))
 
     computed_group = base_group or "Не указана"
     last_movement = None
@@ -136,7 +140,8 @@ def compute_animal_state(
     if import_id:
         future_sql += " AND (import_id=? OR source='manual')"
         future_params.append(import_id)
-    future_count = db.execute(future_sql, future_params).fetchone()[0]
+    future_count = db.execute(future_sql, future_params).fetchone()[0] if event_rows is None else sum(
+        bool(ev['event_date'] and ev['event_date'] > cutoff_date) for ev in event_rows)
 
     undated_sql = """
         SELECT COUNT(*) FROM events
@@ -147,7 +152,8 @@ def compute_animal_state(
     if import_id:
         undated_sql += " AND (import_id=? OR source='manual')"
         undated_params.append(import_id)
-    undated_count = db.execute(undated_sql, undated_params).fetchone()[0]
+    undated_count = db.execute(undated_sql, undated_params).fetchone()[0] if event_rows is None else sum(
+        not ev['event_date'] for ev in event_rows)
 
     if future_count > 0:
         contradictions.append(

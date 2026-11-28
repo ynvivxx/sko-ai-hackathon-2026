@@ -1,17 +1,19 @@
 """Manual passport corrections overlay imports; original source rows stay intact."""
 import json
 from datetime import datetime, timezone, timedelta
+from farm_time import cutoff_date, FARM_TIMEZONE
 
 FIELDS = {"name", "breed", "birth_date", "mother", "father", "current_group"}
 MISSING_FIELDS = {"inventory_number": "INVENTORY_NUMBER", "inj": "INJ",
                   "mother": "MOTHER", "father": "FATHER", "current_group": "GROUP"}
 
 
-def corrected_snapshot(db, animal_id, snapshot, as_of=None):
+def corrected_snapshot(db, animal_id, snapshot, as_of=None, correction_rows=None):
     if snapshot is None:
         return None
+    as_of = cutoff_date(as_of)
     result = dict(snapshot)
-    corrections = db.execute(
+    corrections = correction_rows if correction_rows is not None else db.execute(
         "SELECT field, value, updated_at, updated_by, note FROM animal_field_corrections WHERE animal_id=?",
         (animal_id,),
     ).fetchall()
@@ -20,7 +22,7 @@ def corrected_snapshot(db, animal_id, snapshot, as_of=None):
     source_labels = {"name": "Кличка", "breed": "Порода", "birth_date": "Дата рождения",
                      "mother": "Мать", "father": "Отец", "current_group": "Группа"}
     for correction in corrections:
-        effective_date = datetime.fromisoformat(correction["updated_at"]).astimezone(timezone(timedelta(hours=5))).date().isoformat()
+        effective_date = datetime.fromisoformat(correction["updated_at"]).astimezone(FARM_TIMEZONE).date().isoformat()
         if as_of and effective_date > as_of:
             continue
         applied.append(dict(correction))

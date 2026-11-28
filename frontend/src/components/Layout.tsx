@@ -3,16 +3,18 @@ import { useAuth } from '../contexts/AuthContext'
 import clsx from 'clsx'
 
 const NAV = [
-  { to: '/', label: 'Импорт', exact: true },
+  { to: '/', label: 'Стадо', exact: true },
+  { to: '/imports', label: 'Импорт', exact: false },
   { to: '/animals', label: 'Животные', exact: false },
-  { to: '/issues', label: 'Конфликты', exact: false },
+  { to: '/issues', label: 'Проверка данных', exact: false },
   { to: '/events', label: 'События', exact: false },
 ]
 
 const PAGE_TITLES: Record<string, string> = {
-  '/': 'Импорт данных',
+  '/': 'Стадо',
+  '/imports': 'Импорт данных',
   '/animals': 'Животные',
-  '/issues': 'Конфликты и неоднозначности',
+  '/issues': 'Проверка данных',
   '/events': 'Ввод событий',
 }
 

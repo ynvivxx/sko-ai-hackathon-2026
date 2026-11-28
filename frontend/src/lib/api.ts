@@ -85,6 +85,8 @@ export function logout(): Promise<unknown> {
 
 // ---- Imports ----
 export interface ImportSummary {
+  reused?: boolean;
+  submittedFileName?: string;
   requiresReprocessing: boolean;
   id: string;
   filename: string;
@@ -100,9 +102,9 @@ export function importFile(file: File, reprocess = false): Promise<ImportSummary
   return request<RawImport>(`/api/imports?reprocess=${reprocess}`, { method: 'POST', body: fd }).then(formatImport);
 }
 
-type RawImport = { requiresReprocessing?: boolean; importId: string; fileName: string; importedAt: string; status: string; counts: Record<string, number> & { perSheet?: ImportSummary['perSheet'] } };
+type RawImport = { reused?: boolean; submittedFileName?: string; requiresReprocessing?: boolean; importId: string; fileName: string; importedAt: string; status: string; counts: Record<string, number> & { perSheet?: ImportSummary['perSheet'] } };
 function formatImport(raw: RawImport): ImportSummary {
-  return { requiresReprocessing: raw.requiresReprocessing ?? false, id: raw.importId, filename: raw.fileName, importedAt: raw.importedAt, status: raw.status, counts: raw.counts, perSheet: raw.counts.perSheet ?? {} };
+  return { reused: raw.reused, submittedFileName: raw.submittedFileName, requiresReprocessing: raw.requiresReprocessing ?? false, id: raw.importId, filename: raw.fileName, importedAt: raw.importedAt, status: raw.status, counts: raw.counts, perSheet: raw.counts.perSheet ?? {} };
 }
 export function getImports(): Promise<ImportSummary[]> {
   return request<{ items: RawImport[] }>('/api/imports').then(r => r.items.map(formatImport));
@@ -130,6 +132,27 @@ export interface AnimalListResponse {
   total: number;
   limit: number;
   offset: number;
+  asOfDate: string;
+  importId: string | null;
+}
+
+export interface HerdSummary {
+  importId: string | null;
+  dataAsOf: string | null;
+  asOfDate: string;
+  timezone: string;
+  animals: { total: number; active: number; exited: number; unknown: number; incomplete: number; needsReview: number; withoutHistory: number };
+  groups: { name: string; count: number }[];
+  unassignedEvents: number;
+  attention: Record<string, number>;
+}
+
+export function getHerdSummary(params: {as_of?: string; import_id?: string} = {}): Promise<HerdSummary> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value);
+  }
+  return request(`/api/herd/summary?${query}`);
 }
 
 export function getAnimals(params: {
@@ -141,6 +164,9 @@ export function getAnimals(params: {
   offset?: number;
   import_id?: string;
   as_of?: string;
+  incomplete?: boolean;
+  needs_review?: boolean;
+  without_history?: boolean;
 }): Promise<AnimalListResponse> {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -260,6 +286,7 @@ export interface Problem {
 export interface ProblemListResponse {
   items: Problem[];
   total: number;
+  groups?: { code: string; sheet: string | null; count: number; referenceCount: number; reason: string | null }[];
 }
 
 export function getProblems(params: {
@@ -268,6 +295,9 @@ export function getProblems(params: {
   severity?: string;
   import_id?: string;
   animal_id?: string;
+  sheet?: string;
+  status?: 'open' | 'resolved';
+  reason?: string;
   limit?: number;
   offset?: number;
 }): Promise<ProblemListResponse> {
@@ -296,20 +326,6 @@ export interface SourceRow {
 
 export function getSourceRow(id: string): Promise<SourceRow> {
   return request(`/api/source-rows/${id}`);
-}
-
-// ---- Herd summary ----
-export interface HerdSummary {
-  importId: string | null;
-  dataAsOf: string | null;
-  animals: { total: number; active: number; exited: number; unknown: number };
-  groups: Array<{ name: string; count: number }>;
-  attention: Record<string, number>;
-}
-
-export function getHerdSummary(as_of?: string): Promise<HerdSummary> {
-  const q = as_of ? `?as_of=${as_of}` : '';
-  return request(`/api/herd/summary${q}`);
 }
 
 export function correctFields(id: string, fields: Record<string, string | null>, note: string): Promise<unknown> {
