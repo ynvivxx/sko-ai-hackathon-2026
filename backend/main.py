@@ -39,9 +39,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from db import connect, init_db
-from importer import import_workbook, classify_status, compute_payload_hash, normalize_key
+from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
+from passport_fields import corrected_snapshot, FIELDS as CORRECTION_FIELDS
+from legacy_identity import canonical_id
+import db as database_module
 
 # ---------------------------------------------------------------------------
 app = FastAPI(
@@ -57,6 +60,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def block_mutations_during_recovery(request, call_next):
+    marker = Path(database_module.DB_PATH).with_name(Path(database_module.DB_PATH).name + ".maintenance")
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/") and marker.exists():
+        return JSONResponse(status_code=503, content={"detail": {
+            "error": "DATABASE_RECOVERY", "message": "Выполняется восстановление связей данных. Повторите действие через минуту."}})
+    return await call_next(request)
 
 # ---------------------------------------------------------------------------
 # Role permission matrix
@@ -190,12 +202,12 @@ def _paginate(sql: str, params: list, limit: int, offset: int, db):
 
 def _current_import_id(db) -> str | None:
     row = db.execute(
-        "SELECT id FROM imports WHERE status='completed' ORDER BY imported_at DESC LIMIT 1"
+        "SELECT id FROM imports WHERE status='completed' ORDER BY julianday(imported_at) DESC LIMIT 1"
     ).fetchone()
     return row["id"] if row else None
 
 
-def _snapshot_for_import(db, animal_id: str, import_id: str) -> dict | None:
+def _snapshot_for_import(db, animal_id: str, import_id: str, as_of=None) -> dict | None:
     row = db.execute(
         "SELECT * FROM animal_snapshots WHERE animal_id=? AND import_id=?",
         (animal_id, import_id),
@@ -206,10 +218,10 @@ def _snapshot_for_import(db, animal_id: str, import_id: str) -> dict | None:
             """SELECT s.* FROM animal_snapshots s
                JOIN imports i ON s.import_id=i.id
                WHERE s.animal_id=? AND i.status='completed'
-               ORDER BY i.imported_at DESC LIMIT 1""",
+               ORDER BY julianday(i.imported_at) DESC LIMIT 1""",
             (animal_id,),
         ).fetchone()
-    return dict(row) if row else None
+    return corrected_snapshot(db, animal_id, row, as_of=as_of) if row else None
 
 
 def _audit(db, user: dict | None, action: str, entity: str | None = None,
@@ -348,7 +360,7 @@ def list_imports(
 ):
     with connect() as db:
         rows, total = _paginate(
-            "SELECT * FROM imports ORDER BY imported_at DESC",
+            "SELECT * FROM imports ORDER BY julianday(imported_at) DESC",
             [], limit, offset, db,
         )
         return {
@@ -366,6 +378,7 @@ def _format_import(row) -> dict:
         "fileName": row["file_name"],
         "fileHash": row["file_hash"],
         "importerVersion": row["importer_ver"],
+        "requiresReprocessing": row["importer_ver"] != IMPORTER_VERSION,
         "importedAt": row["imported_at"],
         "counts": json.loads(row["counts_json"] or "{}"),
         "missingSheets": json.loads(row["problems_json"] or "{}"),
@@ -397,6 +410,7 @@ def herd_summary(
         missing_counts: dict[str, int] = {}
 
         for s in snapshots:
+            s = corrected_snapshot(db, s["animal_id"], s, as_of=as_of)
             state = compute_animal_state(db, s["animal_id"], dict(s), as_of=as_of, import_id=iid)
             group = state["currentGroup"] or "РќРµ СѓРєР°Р·Р°РЅР°"
             groups[group] = groups.get(group, 0) + 1
@@ -477,7 +491,7 @@ def list_animals(
 
         if search:
             pat = f"%{search}%"
-            sql += " AND (s.inventory_number LIKE ? OR s.inj LIKE ? OR s.name LIKE ? OR a.id IN (SELECT animal_id FROM animal_identifiers WHERE value LIKE ?))"
+            sql += " AND (s.inventory_number LIKE ? OR s.inj LIKE ? OR COALESCE((SELECT value FROM animal_field_corrections WHERE animal_id=a.id AND field='name'),s.name) LIKE ? OR a.id IN (SELECT animal_id FROM animal_identifiers WHERE id_type IN ('inj','inventory','name') AND value LIKE ?))"
             params.extend([pat, pat, pat, pat])
         if status:
             sql += " AND s.status LIKE ?"
@@ -490,7 +504,11 @@ def list_animals(
                     "(SELECT animal_id FROM problems WHERE import_id=? AND code=?)")
             params.extend([iid, problem])
 
-        sql += " ORDER BY s.inventory_number, s.id"
+        if search:
+            sql += " ORDER BY CASE WHEN s.inventory_number=? THEN 0 WHEN s.inj=? THEN 1 ELSE 2 END, s.inventory_number, s.id"
+            params.extend([search.strip(), search.strip()])
+        else:
+            sql += " ORDER BY s.inventory_number, s.id"
         rows, total = _paginate(sql, params, limit, offset, db)
 
         items = [_format_animal_summary(r, db, as_of=as_of, import_id=iid) for r in rows]
@@ -498,6 +516,8 @@ def list_animals(
 
 
 def _format_animal_summary(row, db=None, as_of=None, import_id=None) -> dict:
+    if db is not None:
+        row = corrected_snapshot(db, row["animal_id"], row, as_of=as_of)
     if db is not None:
         state = compute_animal_state(db, row["animal_id"], dict(row), as_of=as_of, import_id=import_id)
         status = state["status"]
@@ -533,12 +553,14 @@ def animal_detail(
     user: dict = Depends(require_read),
 ):
     with connect() as db:
+        if import_id is None:
+            animal_id = canonical_id(db, animal_id)
         animal = db.execute("SELECT * FROM animals WHERE id=?", (animal_id,)).fetchone()
         if animal is None:
             _error(404, "NOT_FOUND", "Р–РёРІРѕС‚РЅРѕРµ РЅРµ РЅР°Р№РґРµРЅРѕ")
 
         iid = import_id or _current_import_id(db)
-        snapshot = _snapshot_for_import(db, animal_id, iid) if iid else None
+        snapshot = _snapshot_for_import(db, animal_id, iid, as_of=as_of) if iid else None
 
         if iid:
             events = db.execute(
@@ -611,7 +633,48 @@ def _format_snapshot(s: dict | None) -> dict:
         "statusCategory": classify_status(s["status"]),
         "currentGroup": s["current_group"],
         "conflicts": conflicts_val,
+        "corrections": s.get("corrections", []) if isinstance(s, dict) else [],
     }
+
+
+@app.patch("/api/animals/{animal_id}/fields")
+def correct_animal_fields(animal_id: str, payload: dict = Body(...),
+                          user: dict = Depends(require_permission("resolve"))):
+    fields = payload.get("fields")
+    note = str(payload.get("note") or "").strip()
+    if not isinstance(fields, dict) or not fields or set(fields) - CORRECTION_FIELDS:
+        _error(422, "INVALID_FIELDS", "Допустимы кличка, порода, дата рождения, мать, отец и группа")
+    if not note:
+        _error(422, "NOTE_REQUIRED", "Укажите основание исправления")
+    cleaned = {}
+    for field, value in fields.items():
+        if value is not None and not isinstance(value, str):
+            _error(422, "INVALID_FIELD_VALUE", "Значение поля должно быть текстом")
+        value = value.strip() if value is not None else None
+        if field == "birth_date" and value:
+            try:
+                parsed = datetime.strptime(value, "%Y-%m-%d").date()
+                if parsed > datetime.now(timezone.utc).date():
+                    raise ValueError()
+            except ValueError:
+                _error(422, "INVALID_DATE", "Дата рождения должна быть действительной датой не в будущем")
+        cleaned[field] = value or None
+    with connect() as db:
+        animal_id = canonical_id(db, animal_id)
+        iid = _current_import_id(db)
+        before = _snapshot_for_import(db, animal_id, iid) if iid else None
+        if before is None:
+            _error(404, "NOT_FOUND", "Паспорт животного не найден")
+        now = datetime.now(timezone.utc).isoformat()
+        for field, value in cleaned.items():
+            db.execute("""INSERT INTO animal_field_corrections
+                (animal_id,field,value,updated_at,updated_by,note) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(animal_id,field) DO UPDATE SET value=excluded.value,
+                updated_at=excluded.updated_at,updated_by=excluded.updated_by,note=excluded.note""",
+                (animal_id, field, value, now, user["username"], note))
+        _audit(db, user, "correct_passport_fields", "animal", animal_id,
+               {"before": {f: before.get(f) for f in cleaned}, "after": cleaned, "note": note})
+    return {"animalId": animal_id, "fields": cleaned, "updatedAt": now, "updatedBy": user["username"]}
 
 
 # ---------------------------------------------------------------------------
@@ -623,11 +686,14 @@ def animal_events(
     animal_id: str,
     import_id: str | None = Query(None),
     event_type: str | None = Query(None),
+    newest_first: bool = Query(False),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
 ):
     with connect() as db:
+        if import_id is None:
+            animal_id = canonical_id(db, animal_id)
         if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
             _error(404, "NOT_FOUND", "Животное не найдено")
 
@@ -642,7 +708,7 @@ def animal_events(
         if event_type:
             sql += " AND type=?"
             params.append(event_type)
-        sql += " ORDER BY event_date IS NULL, event_date, id"
+        sql += " ORDER BY event_date IS NULL, event_date DESC, id DESC" if newest_first else " ORDER BY event_date IS NULL, event_date, id"
         rows, total = _paginate(sql, params, limit, offset, db)
         return {
             "items": [_format_event(r, db) for r in rows],
@@ -735,7 +801,7 @@ def create_event(
             _error(409, "NO_DATA", "РЎРЅР°С‡Р°Р»Р° РІС‹РїРѕР»РЅРёС‚Рµ РёРјРїРѕСЂС‚ РґР°РЅРЅС‹С…")
 
         # Resolve animal
-        animal_id = payload.get("animalId")
+        animal_id = canonical_id(db, payload.get("animalId"))
         if animal_id is None:
             # Try by inventory number
             inv = payload.get("inventoryNumber")
@@ -812,6 +878,7 @@ def text_or_none(v) -> str | None:
 @app.get("/api/problems")
 def list_problems(
     code: str | None = Query(None),
+    codes: str | None = Query(None, description="Коды проблем через запятую"),
     severity: str | None = Query(None),
     import_id: str | None = Query(None),
     animal_id: str | None = Query(None),
@@ -829,6 +896,11 @@ def list_problems(
         if code:
             sql += " AND code=?"
             params.append(code)
+        elif codes:
+            selected_codes = [value.strip() for value in codes.split(",") if value.strip()][:20]
+            if selected_codes:
+                sql += " AND code IN (" + ",".join("?" for _ in selected_codes) + ")"
+                params.extend(selected_codes)
         if severity:
             sql += " AND severity=?"
             params.append(severity)
@@ -860,6 +932,7 @@ def rebind_event(
     now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
+        target_animal_id = canonical_id(db, target_animal_id)
         if db.execute("SELECT 1 FROM animals WHERE id=?", (target_animal_id,)).fetchone() is None:
             _error(404, "ANIMAL_NOT_FOUND", "Целевое животное не найдено")
 
@@ -972,6 +1045,7 @@ def resolve_problem(
     now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
+        target_animal_id = canonical_id(db, target_animal_id)
         prob = db.execute("SELECT * FROM problems WHERE id=?", (problem_id,)).fetchone()
         if prob is None:
             _error(404, "NOT_FOUND", "Проблема не найдена")
@@ -1084,6 +1158,7 @@ def assign_inj(
     now = datetime.now(timezone.utc).isoformat()
 
     with connect() as db:
+        animal_id = canonical_id(db, animal_id)
         if db.execute("SELECT 1 FROM animals WHERE id=?", (animal_id,)).fetchone() is None:
             _error(404, "ANIMAL_NOT_FOUND", "Животное не найдено")
 

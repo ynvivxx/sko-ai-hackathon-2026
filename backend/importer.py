@@ -30,8 +30,9 @@ from typing import Any
 from openpyxl import load_workbook
 
 from db import connect
+from legacy_identity import canonical_id, reconcile_legacy_identities
 
-IMPORTER_VERSION = "3"
+IMPORTER_VERSION = "4"
 
 # ---------------------------------------------------------------------------
 # Sheet → event-type mapping
@@ -67,6 +68,10 @@ def classify_status(raw: str | None) -> str:
     if not raw:
         return "unknown"
     s = raw.strip()
+    if s.lower() in ("погибла", "погиб", "падёж", "падеж"):
+        return "exited"
+    if s.lower() in ("неактивна", "неактивен", "не активно", "не в стаде"):
+        return "unknown"
     if _ACTIVE_PATTERNS.search(s):
         return "active"
     if _EXIT_PATTERNS.search(s):
@@ -316,7 +321,7 @@ class ResolutionResult(dict):
         return super().__getitem__(item)
 
 
-def _lookup_by_id_type(db, id_type: str, value: str | None) -> list[str]:
+def _lookup_by_id_type(db, id_type: str, value: str | None, import_id=None) -> list[str]:
     """Return list of distinct animal_ids matching the given identifier."""
     if not value:
         return []
@@ -325,7 +330,12 @@ def _lookup_by_id_type(db, id_type: str, value: str | None) -> list[str]:
         "WHERE id_type=? AND value=?",
         (id_type, str(value)),
     ).fetchall()
-    return [r["animal_id"] for r in rows]
+    candidates = sorted({canonical_id(db, r["animal_id"]) for r in rows})
+    if import_id and db.execute("SELECT 1 FROM animal_snapshots WHERE import_id=? LIMIT 1", (import_id,)).fetchone():
+        candidates = [animal_id for animal_id in candidates if db.execute(
+            "SELECT 1 FROM animal_snapshots WHERE animal_id=? AND import_id=?",
+            (animal_id, import_id)).fetchone()]
+    return candidates
 
 
 def resolve_animal(
@@ -355,8 +365,8 @@ def resolve_animal(
                 norm_inv = parsed_inv
                 is_inv_name = True
 
-    inj_matches: list[str] = _lookup_by_id_type(db, "inj", norm_inj) if norm_inj else []
-    inv_matches: list[str] = _lookup_by_id_type(db, "inventory", norm_inv) if norm_inv else []
+    inj_matches: list[str] = _lookup_by_id_type(db, "inj", norm_inj, import_id) if norm_inj else []
+    inv_matches: list[str] = _lookup_by_id_type(db, "inventory", norm_inv, import_id) if norm_inv else []
 
     # Rule set:
     # 1. Both INJ and inventory provided
@@ -511,6 +521,7 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
             "blankRowsSkipped": 0,
             "possibleDuplicates": 0,
         }
+        counts["legacyIdentityRepair"] = reconcile_legacy_identities(db, normalize_key)
         per_sheet: dict[str, dict] = {}
 
         # ── Stage all source rows ────────────────────────────────────────────
@@ -595,16 +606,12 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                     "meth": _meth,
                 })
 
-            # Pass 2: detect shared inventory numbers across all animals
-            shared_inv_map: dict[str, list[str]] = {}
-            for row in db.execute(
-                """SELECT value, GROUP_CONCAT(DISTINCT animal_id) AS aids, COUNT(DISTINCT animal_id) AS cnt
-                   FROM animal_identifiers
-                   WHERE id_type='inventory'
-                   GROUP BY value
-                   HAVING cnt > 1"""
-            ).fetchall():
-                shared_inv_map[row["value"]] = row["aids"].split(",")
+            # Current source claims, not inactive legacy copies of the herd.
+            current_inventory_claims = {}
+            for item in registry_items:
+                if item["inventory"]:
+                    current_inventory_claims.setdefault(item["inventory"], set()).add(item["animal_id"])
+            shared_inv_map = {value: sorted(ids) for value, ids in current_inventory_claims.items() if len(ids) > 1}
 
             counts["sharedInventoryNumbers"] = len(shared_inv_map)
 

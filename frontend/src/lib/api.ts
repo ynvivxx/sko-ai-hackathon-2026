@@ -1,0 +1,317 @@
+import { getToken, clearToken } from './auth';
+
+const BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000';
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+export class NetworkError extends Error {
+  constructor() {
+    super('Нет соединения с сервером');
+    this.name = 'NetworkError';
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  skipAuth = false,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(options.headers as Record<string, string>),
+  };
+  if (!skipAuth) {
+    const token = getToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+  if (!(options.body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, { ...options, headers });
+  } catch {
+    throw new NetworkError();
+  }
+
+  if (res.status === 401 && !skipAuth) {
+    clearToken();
+    window.dispatchEvent(new Event('bovid:session-expired'));
+    throw new ApiError(401, 'Сессия истекла');
+  }
+
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      const detail = body?.detail;
+      msg = body?.error?.message ?? detail?.message ?? (typeof detail === 'string' ? detail : Array.isArray(detail) ? detail.map((d: {msg?: string}) => d.msg).join('; ') : body?.message) ?? msg;
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(res.status, msg);
+  }
+
+  if (res.status === 204) return undefined as unknown as T;
+  return res.json() as Promise<T>;
+}
+
+// ---- Auth ----
+export interface User {
+  id: string;
+  username: string;
+  role: string;
+}
+
+export function login(username: string, password: string): Promise<{ token: string; user: User }> {
+  return request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  }, true);
+}
+
+export function getMe(): Promise<User> {
+  return request('/api/auth/me');
+}
+
+export function logout(): Promise<unknown> {
+  return request('/api/auth/logout', { method: 'POST' });
+}
+
+// ---- Imports ----
+export interface ImportSummary {
+  requiresReprocessing: boolean;
+  id: string;
+  filename: string;
+  importedAt: string;
+  status: string;
+  counts: Record<string, number>;
+  perSheet: Record<string, Record<string, number>>;
+}
+
+export function importFile(file: File, reprocess = false): Promise<ImportSummary> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return request<RawImport>(`/api/imports?reprocess=${reprocess}`, { method: 'POST', body: fd }).then(formatImport);
+}
+
+type RawImport = { requiresReprocessing?: boolean; importId: string; fileName: string; importedAt: string; status: string; counts: Record<string, number> & { perSheet?: ImportSummary['perSheet'] } };
+function formatImport(raw: RawImport): ImportSummary {
+  return { requiresReprocessing: raw.requiresReprocessing ?? false, id: raw.importId, filename: raw.fileName, importedAt: raw.importedAt, status: raw.status, counts: raw.counts, perSheet: raw.counts.perSheet ?? {} };
+}
+export function getImports(): Promise<ImportSummary[]> {
+  return request<{ items: RawImport[] }>('/api/imports').then(r => r.items.map(formatImport));
+}
+
+export function getImport(id: string): Promise<ImportSummary> {
+  return request<RawImport>(`/api/imports/${id}`).then(formatImport);
+}
+
+// ---- Animals ----
+export interface AnimalListItem {
+  id: string;
+  inventoryNumber: string | null;
+  inj: string | null;
+  name: string | null;
+  sex: string | null;
+  statusCategory: 'active' | 'exited' | 'unknown';
+  currentGroup: string | null;
+  missing: string[];
+  status: string;
+}
+
+export interface AnimalListResponse {
+  items: AnimalListItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export function getAnimals(params: {
+  search?: string;
+  status?: string;
+  group?: string;
+  problem?: string;
+  limit?: number;
+  offset?: number;
+  import_id?: string;
+  as_of?: string;
+}): Promise<AnimalListResponse> {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') q.set(k, String(v));
+  }
+  return request(`/api/animals?${q}`);
+}
+
+export interface AnimalPassport {
+  id: string;
+  identity: {
+    inventoryNumber: string | null;
+    inj: string | null;
+    name: string | null;
+    sex: string | null;
+    breed: string | null;
+    birthDate: string | null;
+    mother: string | null;
+    father: string | null;
+    currentGroup: string | null;
+    corrections?: Array<{ field: string; value: string | null; updated_at: string; updated_by: string; note: string }>;
+    conflicts?: Record<string, unknown[]>;
+  };
+  computedState: {
+    statusCategory: string;
+    currentGroup: string | null;
+    status: string;
+    asOfDate: string;
+    contradictions: string[];
+    lastMovement: { date: string; fromGroup: string | null; toGroup: string } | null;
+    exitDetails: { date: string; exitType: string | null; reason: string | null } | null;
+  };
+  identifiers: Array<{ type: string; value: string; importId: string }>;
+  completeness: { status: string; missing: string[] };
+  problems: Problem[];
+  events?: EventItem[];
+}
+
+export function getAnimal(id: string, params?: { import_id?: string; as_of?: string }): Promise<AnimalPassport> {
+  const q = new URLSearchParams();
+  if (params?.import_id) q.set('import_id', params.import_id);
+  if (params?.as_of) q.set('as_of', params.as_of);
+  return request(`/api/animals/${id}?${q}`);
+}
+
+// ---- Events ----
+export interface EventSource {
+  sheet: string;
+  row: number;
+  sourceRowId: string;
+  kind: string;
+}
+
+export interface EventItem {
+  id: string;
+  type: string;
+  date: string | null;
+  rawDate: string | null;
+  data: Record<string, unknown>;
+  source: EventSource | null;
+  resolutionStatus: string;
+  resolutionMethod: string | null;
+  createdBy: string | null;
+  createdAt: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  resolutionOrigin?: { decisionId: number; applicationMethod: string; resolvedBy: string; resolvedAt: string } | null;
+  animalId?: string;
+}
+
+export interface EventListResponse {
+  items: EventItem[];
+  total: number;
+}
+
+export function getAnimalEvents(
+  animalId: string,
+  params?: { import_id?: string; event_type?: string; limit?: number; offset?: number; newest_first?: boolean },
+): Promise<EventListResponse> {
+  const q = new URLSearchParams();
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined) q.set(k, String(v));
+    }
+  }
+  return request(`/api/animals/${animalId}/events?${q}`);
+}
+
+export function createEvent(body: Record<string, unknown>): Promise<EventItem> {
+  return request('/api/events', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function rebindEvent(eventId: string, animalId: string, note?: string): Promise<unknown> {
+  return request(`/api/events/${eventId}/rebind`, {
+    method: 'POST',
+    body: JSON.stringify({ animalId, note: note ?? '' }),
+  });
+}
+
+// ---- Problems ----
+export interface Problem {
+  id: string;
+  code: string;
+  severity: string;
+  message: string;
+  animalId: string | null;
+  importId: string | null;
+  eventId: string | null;
+  sourceSheet: string | null;
+  sourceRow: number | null;
+  sourceRowId: string | null;
+  resolvedAt: string | null;
+  source: { sheet: string | null; row: number | null; sourceRowId: string | null };
+  details?: Record<string, unknown>;
+}
+
+export interface ProblemListResponse {
+  items: Problem[];
+  total: number;
+}
+
+export function getProblems(params: {
+  code?: string;
+  codes?: string;
+  severity?: string;
+  import_id?: string;
+  animal_id?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<ProblemListResponse> {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') q.set(k, String(v));
+  }
+  return request<{ items: Problem[]; total: number }>(`/api/problems?${q}`).then(r => ({ ...r, items: r.items.map(p => ({ ...p, sourceSheet: p.source?.sheet ?? null, sourceRow: p.source?.row ?? null, sourceRowId: p.source?.sourceRowId ?? null })) }));
+}
+
+export function resolveProblem(problemId: string, animalId: string, note?: string): Promise<unknown> {
+  return request(`/api/problems/${problemId}/resolution`, {
+    method: 'POST',
+    body: JSON.stringify({ animalId, note: note ?? '' }),
+  });
+}
+
+// ---- Source rows ----
+export interface SourceRow {
+  id: string;
+  importId: string;
+  sheet: string;
+  physicalRow: number;
+  values: Record<string, unknown>;
+}
+
+export function getSourceRow(id: string): Promise<SourceRow> {
+  return request(`/api/source-rows/${id}`);
+}
+
+// ---- Herd summary ----
+export interface HerdSummary {
+  importId: string | null;
+  dataAsOf: string | null;
+  animals: { total: number; active: number; exited: number; unknown: number };
+  groups: Array<{ name: string; count: number }>;
+  attention: Record<string, number>;
+}
+
+export function getHerdSummary(as_of?: string): Promise<HerdSummary> {
+  const q = as_of ? `?as_of=${as_of}` : '';
+  return request(`/api/herd/summary${q}`);
+}
+
+export function correctFields(id: string, fields: Record<string, string | null>, note: string): Promise<unknown> {
+  return request(`/api/animals/${id}/fields`, { method: 'PATCH', body: JSON.stringify({ fields, note }) });
+}

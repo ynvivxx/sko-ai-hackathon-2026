@@ -15,6 +15,26 @@ DB_PATH = Path(__file__).with_name("bovid.db")
 _SCHEMA_V1 = """
 PRAGMA journal_mode=WAL;
 
+CREATE TABLE IF NOT EXISTS animal_identity_redirects (
+    alias_id TEXT PRIMARY KEY REFERENCES animals(id),
+    canonical_id TEXT NOT NULL REFERENCES animals(id),
+    inj TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK(alias_id != canonical_id)
+);
+CREATE INDEX IF NOT EXISTS idx_identity_redirect_canonical ON animal_identity_redirects(canonical_id);
+
+CREATE TABLE IF NOT EXISTS animal_field_corrections (
+    animal_id TEXT NOT NULL REFERENCES animals(id),
+    field TEXT NOT NULL,
+    value TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY(animal_id, field)
+);
+
 -- ── Imports ────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS imports (
     id            TEXT PRIMARY KEY,
@@ -188,7 +208,6 @@ CREATE TABLE IF NOT EXISTS manual_event_resolutions (
 );
 CREATE INDEX IF NOT EXISTS idx_mer_file_pos ON manual_event_resolutions(file_hash, source_sheet, source_row);
 CREATE INDEX IF NOT EXISTS idx_mer_payload ON manual_event_resolutions(source_sheet, payload_hash);
-CREATE INDEX IF NOT EXISTS idx_mer_active ON manual_event_resolutions(source_sheet, payload_hash) WHERE is_superseded = 0;
 
 -- ── Manual event resolution applications ──────────────────────────────────
 -- Tracks each individual application of a manual decision to a source row.

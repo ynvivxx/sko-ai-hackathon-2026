@@ -15,6 +15,10 @@ dist/
 build/
 .vite/
 *.db
+*.db-wal
+*.db-shm
+*.db.maintenance
+*_before_recovery_*.json
 
 # System files
 .DS_Store

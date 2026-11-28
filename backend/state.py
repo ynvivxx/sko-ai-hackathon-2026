@@ -11,8 +11,9 @@ Computes the dynamic state of an animal taking into account:
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from importer import classify_status
+from passport_fields import corrected_snapshot
 
 
 def compute_animal_state(
@@ -32,17 +33,19 @@ def compute_animal_state(
     - import_id: optional scope of import. If provided, considers events from this import + manual events.
     """
     contradictions = []
-    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    farm_timezone = timezone(timedelta(hours=5))
+    today_iso = datetime.now(farm_timezone).strftime("%Y-%m-%d")
     cutoff_date = as_of or today_iso
 
     # 1. Base values from registry snapshot if present
+    base_snapshot = corrected_snapshot(db, animal_id, base_snapshot, as_of=cutoff_date)
     base_group = base_snapshot.get("current_group") if base_snapshot else "Не указана"
     raw_status = base_snapshot.get("status") if base_snapshot else "Не указан"
     base_category = classify_status(raw_status)
 
     # 2. Query dated, confirmed events up to cutoff_date
     sql = """
-        SELECT type, event_date, data_json, source, import_id
+        SELECT type, event_date, data_json, source, import_id, created_at
         FROM events
         WHERE animal_id=?
           AND resolution_status='resolved'
@@ -68,16 +71,23 @@ def compute_animal_state(
         data = json.loads(ev["data_json"] or "{}")
 
         if ev_type == "movement":
+            corrected_at = base_snapshot.get("_group_corrected_at") if base_snapshot else None
+            if corrected_at:
+                correction_date = datetime.fromisoformat(corrected_at).astimezone(farm_timezone).date().isoformat()
+                if ev_date < correction_date or (ev_date == correction_date and (ev["created_at"] or "") <= corrected_at):
+                    continue
             to_grp = (
                 data.get("Куда")
                 or data.get("to_group")
                 or data.get("toGroup")
                 or data.get("destination")
+                or data.get("to")
             )
             from_grp = (
                 data.get("Откуда")
                 or data.get("from_group")
                 or data.get("fromGroup")
+                or data.get("from")
             )
             if to_grp and str(to_grp).strip():
                 computed_group = str(to_grp).strip()
