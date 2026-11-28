@@ -1,5 +1,8 @@
 # Environment and secrets
 .env
+.env.*
+!.env.example
+.bovid-demo/
 *.key
 *.pem
 
