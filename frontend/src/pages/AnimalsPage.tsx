@@ -135,7 +135,7 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
       {corrections.length > 0 && <details className="passport-detail"><summary>Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
     </section> : <>
       {tab.key === 'health' && <PassportMilkRestrictions animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
-        importId={importId} onSource={setSourceRowId} />}
+        importId={importId} asOf={asOf} onSource={setSourceRowId} />}
       <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
         importId={importId} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />
     </>}

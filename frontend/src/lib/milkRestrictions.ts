@@ -33,6 +33,14 @@ export function formatMilkTime(value: string) {
 
 export const MILK_END_UNKNOWN = 'Срок окончания не определён'
 
+// A historical calendar cutoff includes the whole farm day, like herd state.
+// Today's cutoff uses the actual server time, not an advance release tonight.
+export function milkReferenceAt(asOf?: string, now = new Date()) {
+  if (!asOf) return undefined
+  const today = new Date(now.getTime() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  return asOf === today ? undefined : asOf + 'T23:59:59.999999+05:00'
+}
+
 export const MILK_FACT_LABELS = {
   treatment_completed: 'Лечение завершено',
   last_administration_at: 'Последнее введение',

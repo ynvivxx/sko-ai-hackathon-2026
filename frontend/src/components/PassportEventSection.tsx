@@ -116,7 +116,7 @@ export default function PassportEventSection({ animal, importId, tab, offset, on
   return <section className="panel">
     <div className="panel-heading history-heading">
       <div><h2><History size={20} aria-hidden="true" />{tab.label}{page && <span className="history-count" aria-label={'Количество записей: ' + number.format(total)}>{number.format(total)}</span>}</h2>
-        {page && <p>От новых записей к ранним, включая отменённые</p>}
+        {page && <p>Полная история от новых записей к ранним, включая отменённые. Дата среза влияет на состояние, а не на этот список.</p>}
       </div>
     </div>
     {query.isLoading && <p className="section-note" role="status">Загрузка событий…</p>}

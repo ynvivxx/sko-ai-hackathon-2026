@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Droplets, TriangleAlert } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { getAnimalMilkRestrictions, getEventHistory, type MilkTreatment } from '../lib/api'
-import { formatMilkTime, MILK_END_UNKNOWN, MILK_REASONS, MILK_STATUSES } from '../lib/milkRestrictions'
+import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN, MILK_REASONS, MILK_STATUSES } from '../lib/milkRestrictions'
 import { dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 import ManualEventDialog from './ManualEventDialog'
 import MilkReviewDialog from './MilkReviewDialog'
@@ -52,17 +52,19 @@ function TreatmentRestriction({ treatment, onSource, onReview }: {
   </article>
 }
 
-export default function PassportMilkRestrictions({ animal, importId, onSource }: {
+export default function PassportMilkRestrictions({ animal, importId, asOf, onSource }: {
   animal: AnimalChoice
   importId?: string
+  asOf?: string
   onSource: (id: string) => void
 }) {
   const { user } = useAuth()
   const [selected, setSelected] = useState<MilkTreatment | null>(null)
   const [notice, setNotice] = useState('')
+  const at = milkReferenceAt(asOf)
   const query = useQuery({
-    queryKey: ['milk-restrictions', 'animal', animal.id, importId],
-    queryFn: () => getAnimalMilkRestrictions(animal.id, { import_id: importId }),
+    queryKey: ['milk-restrictions', 'animal', animal.id, importId, at],
+    queryFn: () => getAnimalMilkRestrictions(animal.id, { import_id: importId, at }),
   })
   const data = query.data
   const treatments = data?.treatments.toSorted((a, b) => MILK_STATUSES.indexOf(a.status) - MILK_STATUSES.indexOf(b.status)) ?? []

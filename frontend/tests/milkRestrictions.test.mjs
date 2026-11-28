@@ -4,13 +4,20 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 const typescript = await readFile(new URL('../src/lib/milkRestrictions.ts', import.meta.url), 'utf8')
-const { changedMilkFacts, loadMilkPage, readMilkFacts } =
+const { changedMilkFacts, loadMilkPage, readMilkFacts, milkReferenceAt } =
   await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(typescript)).toString('base64'))
 
 const counts = { restricted: 2, needs_review: 3, no_recorded_restriction: 7 }
 const keys = Object.keys(counts)
 const all = keys.flatMap(status => Array.from({ length: counts[status] }, (_, index) => ({ id: status + index, status })))
 const at = '2026-11-28T12:00:00+05:00'
+
+test('passport historical cutoff follows the farm day; today never advances to tonight', () => {
+  const now = new Date('2026-11-27T19:01:00Z')
+  assert.equal(milkReferenceAt('2026-11-27', now), '2026-11-27T23:59:59.999999+05:00')
+  assert.equal(milkReferenceAt('2026-11-28', now), undefined)
+  assert.equal(milkReferenceAt(undefined, now), undefined)
+})
 
 function makeReader(calls, adjust = page => page) {
   return async params => {
