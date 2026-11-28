@@ -1,18 +1,39 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { BookOpen, ClipboardList, History, Pencil, Plus, Search, Tag, TriangleAlert, X } from 'lucide-react'
+import { BookOpen, ClipboardList, Pencil, Plus, Search, Tag, TriangleAlert, X } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
-import { getAnimals, getAnimal, getAnimalEvents, getSourceRow } from '../lib/api'
-import { dateLabel, EVENT_LABELS, FIELD_LABELS } from '../lib/presentation'
+import { getAnimals, getAnimal, getSourceRow } from '../lib/api'
+import { dateLabel, FIELD_LABELS, NOT_SPECIFIED } from '../lib/presentation'
 import { eventTypesForRole } from '../lib/roles'
 import { useAuth } from '../contexts/AuthContext'
-import EventHistory from '../components/EventHistory'
+import PassportEventSection from '../components/PassportEventSection'
+import { PASSPORT_TABS, passportTab, type PassportTab } from '../lib/passportSections'
 import PassportEditor from '../components/PassportEditor'
 
 const PAGE_SIZE = 30
 const statusLabels: Record<string, string> = { active: 'В стаде', exited: 'Выбыло', unknown: 'Статус не определён' }
-const eventFilters = ['movement', 'insemination', 'calving', 'milk_test', 'treatment', 'vet_activity', 'exit']
+function PassportTabs({ tab, onTab }: { tab: PassportTab; onTab: (key: PassportTab['key']) => void }) {
+  return <div className="panel passport-tabs" role="tablist" aria-label="Разделы паспорта" onKeyDown={event => {
+    const current = PASSPORT_TABS.indexOf(tab)
+    const next = {
+      ArrowLeft: (current + PASSPORT_TABS.length - 1) % PASSPORT_TABS.length,
+      ArrowRight: (current + 1) % PASSPORT_TABS.length,
+      Home: 0,
+      End: PASSPORT_TABS.length - 1,
+    }[event.key]
+    if (next === undefined) return
+    event.preventDefault()
+    const key = PASSPORT_TABS[next].key
+    event.currentTarget.querySelector<HTMLButtonElement>('#passport-tab-' + key)?.focus()
+    onTab(key)
+  }}>
+    {PASSPORT_TABS.map(item => <button key={item.key} id={'passport-tab-' + item.key} type="button" role="tab"
+      aria-selected={item.key === tab.key} aria-controls="passport-section" tabIndex={item.key === tab.key ? 0 : -1} onClick={() => onTab(item.key)}>
+      {item.label}
+    </button>)}
+  </div>
+}
 
 function Status({ category }: { category: string }) {
   return <span className={'animal-status status-' + category}><span aria-hidden="true" />{statusLabels[category] ?? statusLabels.unknown}</span>
@@ -40,19 +61,21 @@ function SourceRowPanel({ sourceRowId, onClose }: { sourceRowId: string; onClose
   </dialog>
 }
 
-function PassportPanel({ animalId, asOf, importId }: { animalId: string; asOf?: string; importId?: string }) {
+function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEventOffset }: {
+  animalId: string
+  asOf?: string
+  importId?: string
+  tab: PassportTab
+  eventOffset: number
+  onTab: (key: PassportTab['key']) => void
+  onEventOffset: (offset: number) => void
+}) {
   const { user } = useAuth()
   const canEdit = user?.role === 'zootechnician'
   const canAddEvent = eventTypesForRole(user?.role).length > 0
   const [editing, setEditing] = useState(false)
   const [sourceRowId, setSourceRowId] = useState<string | null>(null)
-  const [offset, setOffset] = useState(0)
-  const [type, setType] = useState('')
   const passportQuery = useQuery({ queryKey: ['animal', animalId, asOf, importId], queryFn: () => getAnimal(animalId, { as_of: asOf, import_id: importId }) })
-  const eventsQuery = useQuery({
-    queryKey: ['animal-events', animalId, type, offset, importId],
-    queryFn: () => getAnimalEvents(animalId, { newest_first: true, import_id: importId, limit: PAGE_SIZE, offset, event_type: type || undefined }),
-  })
   if (passportQuery.isLoading) return <p className="panel section-note" role="status">Загрузка паспорта…</p>
   if (passportQuery.error) return <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось получить паспорт. {passportQuery.error.message}</p><button className="btn-secondary mt-3" onClick={() => void passportQuery.refetch()}>Повторить</button></div>
   const passport = passportQuery.data
@@ -64,29 +87,28 @@ function PassportPanel({ animalId, asOf, importId }: { animalId: string; asOf?: 
   const conflicts = Object.entries(identity.conflicts ?? {})
   const invalidNumbers = passport.problems.filter(problem => problem.code === 'INVALID_NUMBER')
   const fields = [
-    ['Дата рождения', identity.birthDate && dateLabel(identity.birthDate)],
+    ['Дата рождения', identity.birthDate && dateLabel(identity.birthDate), identity.birthDate && (corrections.some(item => item.field === 'birth_date') ? 'Исправлено сотрудником' : 'Из реестра')],
     ['Порода', identity.breed],
     ['Пол', identity.sex],
     ['Мать', identity.mother],
     ['Отец', identity.father],
   ]
-  const total = eventsQuery.data?.total ?? 0
 
   return <div className="passport-stack">
     <section className="panel passport-identity" aria-labelledby="animal-name">
       <div className="identity-top">
         <span className="identity-mark"><Tag size={29} strokeWidth={1.65} aria-hidden="true" /></span>
-        <div className="identity-name"><p>Цифровой паспорт</p><h2 id="animal-name">{identity.name || (identity.inventoryNumber ? 'Животное № ' + identity.inventoryNumber : 'Животное без клички')}</h2></div>
+        <div className="identity-name"><p>Цифровой паспорт</p><h2 id="animal-name">{identity.name || (identity.inventoryNumber ? 'Животное № ' + identity.inventoryNumber : 'Животное без клички')}</h2>{!identity.name && <p>Кличка · {NOT_SPECIFIED}</p>}</div>
         <Status category={state.statusCategory} />
       </div>
       <dl className="identity-data">
-        <div><dt>ИНЖ</dt><dd>{identity.inj || 'Не указан'}</dd></div>
-        <div><dt>Инв. номер</dt><dd>{identity.inventoryNumber || 'Не указан'}</dd></div>
-        <div><dt>Текущая группа</dt><dd>{state.currentGroup || 'Не указана'}</dd></div>
+        <div><dt>ИНЖ</dt><dd>{identity.inj || NOT_SPECIFIED}</dd></div>
+        <div><dt>Инв. номер</dt><dd>{identity.inventoryNumber || NOT_SPECIFIED}</dd></div>
+        <div><dt>Текущая группа</dt><dd>{state.currentGroup || NOT_SPECIFIED}</dd></div>
       </dl>
       {state.exitDetails && <p className="text-sm mb-3">Выбытие {dateLabel(state.exitDetails.date)}{state.exitDetails.exitType && ' · ' + state.exitDetails.exitType}{state.exitDetails.reason && ' · ' + state.exitDetails.reason}</p>}
       <div className="identity-footer">
-        <p>Состояние на {dateLabel(state.asOfDate)}</p>
+        <p>Состояние на <time dateTime={state.asOfDate}>{dateLabel(state.asOfDate)}</time></p>
         <div className="identity-actions">
           {canEdit && <button className="btn-secondary" type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}><Pencil size={15} aria-hidden="true" />Исправить сведения</button>}
           {canAddEvent && <Link className="btn-primary" to={'/events?animalId=' + encodeURIComponent(passport.id)}><Plus size={17} aria-hidden="true" />Добавить событие</Link>}
@@ -94,9 +116,14 @@ function PassportPanel({ animalId, asOf, importId }: { animalId: string; asOf?: 
       </div>
     </section>
     {editing && <PassportEditor passport={passport} onClose={() => setEditing(false)} />}
-    <section className="panel passport-profile">
+    <PassportTabs tab={tab} onTab={onTab} />
+    <div id="passport-section" className="passport-tab-panel" role="tabpanel" aria-labelledby={'passport-tab-' + tab.key} tabIndex={0}>
+    {tab.key === 'overview' ? <section className="panel passport-profile">
       <div className="panel-heading"><h2><ClipboardList size={19} aria-hidden="true" /> Сведения и происхождение</h2></div>
-      <dl className="profile-fields">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd className={clsx(!value && 'text-text-muted')}>{value || 'Не указано'}</dd></div>)}</dl>
+      <dl className="profile-fields">{fields.map(([label, value, source]) => <div key={label}>
+        <dt>{label}</dt><dd className={clsx(!value && 'text-text-muted')}>{value || NOT_SPECIFIED}</dd>
+        {source && <dd className="profile-source">{source}</dd>}
+      </div>)}</dl>
       {missing.length > 0 && <div className="passport-notice">
         <TriangleAlert size={18} aria-hidden="true" />
         <div><strong>Есть пропуски в реестре</strong><p>{missing.map(code => FIELD_LABELS[code] ?? code).join(', ')}.</p></div>
@@ -105,23 +132,9 @@ function PassportPanel({ animalId, asOf, importId }: { animalId: string; asOf?: 
       {!!state.contradictions?.length && <div className="passport-notice"><TriangleAlert size={18} aria-hidden="true" /><div>{state.contradictions.map((item, index) => <p key={index}>{item}</p>)}</div></div>}
       {invalidNumbers.length > 0 && <details className="passport-detail"><summary>Числовые показатели для проверки ({invalidNumbers.length})</summary>{invalidNumbers.map(problem => <div className="mt-2" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-action" onClick={() => setSourceRowId(String(problem.source?.sourceRowId))}>Открыть исходную строку</button>}</div>)}</details>}
       {corrections.length > 0 && <details className="passport-detail"><summary>Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
-    </section>
-    <section className="panel">
-      <div className="panel-heading history-heading">
-        <div><h2><History size={20} aria-hidden="true" /> История событий {eventsQuery.data && <span className="history-count">{total.toLocaleString('ru-RU')}</span>}</h2><p>От новых к ранним</p></div>
-        <select aria-label="Тип событий" className="select history-filter" value={type} onChange={event => { setType(event.target.value); setOffset(0) }}>
-          <option value="">Все события</option>
-          {eventFilters.map(key => <option value={key} key={key}>{EVENT_LABELS[key]}</option>)}
-        </select>
-      </div>
-      {eventsQuery.isLoading && <p className="section-note" role="status">Загрузка истории…</p>}
-      {eventsQuery.error && <div className="section-note"><p role="alert" className="text-err-text">История не загрузилась</p><button className="btn-secondary mt-2" onClick={() => void eventsQuery.refetch()}>Повторить</button></div>}
-      {eventsQuery.data && <EventHistory events={eventsQuery.data.items} onSource={setSourceRowId} />}
-      {total > PAGE_SIZE && <div className="pager"><span>{offset + 1}–{Math.min(offset + PAGE_SIZE, total)} из {total}</span><div>
-        <button className="btn-secondary" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>Назад</button>
-        <button className="btn-secondary" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>Далее</button>
-      </div></div>}
-    </section>
+    </section> : <PassportEventSection animalId={passport.id} importId={importId} tab={tab} offset={eventOffset}
+      onOffset={onEventOffset} onSource={setSourceRowId} />}
+    </div>
     {sourceRowId && <SourceRowPanel sourceRowId={sourceRowId} onClose={() => setSourceRowId(null)} />}
   </div>
 }
@@ -139,6 +152,9 @@ export default function AnimalsPage() {
   const [params, setParams] = useSearchParams()
   const search = params.get('search') ?? ''
   const selectedId = params.get('animalId')
+  const tab = passportTab(params.get('tab'))
+  const requestedEventOffset = Number(params.get('event_offset'))
+  const eventOffset = Number.isSafeInteger(requestedEventOffset) && requestedEventOffset > 0 ? requestedEventOffset : 0
   const offset = Math.max(0, Number(params.get('offset')) || 0)
   const passportRegion = useRef<HTMLElement>(null)
   useEffect(() => {
@@ -166,8 +182,23 @@ export default function AnimalsPage() {
     const next = new URLSearchParams(params)
     next.delete('offset')
     next.delete('animalId')
+    next.delete('tab')
+    next.delete('event_offset')
     if (value) next.set(key, value)
     else next.delete(key)
+    setParams(next)
+  }
+  const changeTab = (key: PassportTab['key']) => {
+    if (key === tab.key) return
+    const next = new URLSearchParams(params)
+    next.set('tab', key)
+    next.delete('event_offset')
+    setParams(next)
+  }
+  const changeEventOffset = (pageOffset: number) => {
+    const next = new URLSearchParams(params)
+    if (pageOffset > 0) next.set('event_offset', String(pageOffset))
+    else next.delete('event_offset')
     setParams(next)
   }
   const setOffset = (pageOffset: number) => {
@@ -188,7 +219,7 @@ export default function AnimalsPage() {
           </select>
           {filterNames.length > 0 && <div className="registry-filters">{filterNames.map(label => <span className="badge-neutral" key={String(label)}>{label}</span>)}<button className="text-action" type="button" onClick={() => {
             const next = new URLSearchParams(params)
-            for (const key of ['group', 'incomplete', 'needs_review', 'without_history', 'offset', 'animalId']) next.delete(key)
+            for (const key of ['group', 'incomplete', 'needs_review', 'without_history', 'offset', 'animalId', 'tab', 'event_offset']) next.delete(key)
             setParams(next)
           }}>Сбросить отбор</button></div>}
         </div>
@@ -199,8 +230,10 @@ export default function AnimalsPage() {
         <ul className="registry-rows">
           {data?.items.map(animal => <li key={animal.id}>
             <button className="registry-row" aria-pressed={selectedId === animal.id} onClick={() => {
+              if (selectedId === animal.id) return
               const next = new URLSearchParams(params)
               next.set('animalId', animal.id)
+              next.delete('event_offset')
               setParams(next)
             }}>
               <span className="registry-mark"><Tag size={16} aria-hidden="true" /></span>
@@ -216,8 +249,13 @@ export default function AnimalsPage() {
         </div></div>}
       </section>
       <section className="passport-region" ref={passportRegion} tabIndex={-1} aria-label="Паспорт животного">{selectedId ? <>
-        <button className="btn-secondary mobile-back" onClick={() => { const next = new URLSearchParams(params); next.delete('animalId'); setParams(next) }}>К списку паспортов</button>
-        <PassportPanel key={[selectedId, filters.as_of, filters.import_id].join('/')} animalId={selectedId} asOf={filters.as_of ?? data?.asOfDate} importId={filters.import_id ?? data?.importId ?? undefined} />
+        <button className="btn-secondary mobile-back" onClick={() => {
+          const next = new URLSearchParams(params)
+          for (const key of ['animalId', 'tab', 'event_offset']) next.delete(key)
+          setParams(next)
+        }}>К списку паспортов</button>
+        <PassportPanel key={[selectedId, filters.as_of, filters.import_id].join('/')} animalId={selectedId} asOf={filters.as_of ?? data?.asOfDate}
+          importId={filters.import_id ?? data?.importId ?? undefined} tab={tab} eventOffset={eventOffset} onTab={changeTab} onEventOffset={changeEventOffset} />
       </> : <div className="panel empty-state passport-empty"><span className="metric-icon green"><BookOpen size={21} aria-hidden="true" /></span><h2>Выберите животное</h2><p>В паспорте будут видны ИНЖ, происхождение, текущая группа и события.</p></div>}</section>
     </div>
   </div>

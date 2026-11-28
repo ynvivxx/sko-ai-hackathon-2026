@@ -235,7 +235,7 @@ export interface EventItem {
   createdAt: string | null;
   resolvedBy: string | null;
   resolvedAt: string | null;
-  resolutionOrigin?: { decisionId: number; applicationMethod: string; resolvedBy: string; resolvedAt: string } | null;
+  resolutionOrigin?: { decisionId: number; applicationMethod: string; resolvedBy: string | null; resolvedAt: string | null; resolutionNote?: string | null } | null;
   animalId?: string;
 }
 
@@ -246,13 +246,15 @@ export interface EventListResponse {
 
 export function getAnimalEvents(
   animalId: string,
-  params?: { import_id?: string; event_type?: string; limit?: number; offset?: number; newest_first?: boolean },
+  params?: { import_id?: string; event_type?: string; event_types?: readonly string[]; limit?: number; offset?: number; newest_first?: boolean },
 ): Promise<EventListResponse> {
   const q = new URLSearchParams();
   if (params) {
-    for (const [k, v] of Object.entries(params)) {
+    const { event_types, ...options } = params;
+    for (const [k, v] of Object.entries(options)) {
       if (v !== undefined) q.set(k, String(v));
     }
+    if (event_types?.length) q.set('event_types', event_types.join(','));
   }
   return request(`/api/animals/${animalId}/events?${q}`);
 }

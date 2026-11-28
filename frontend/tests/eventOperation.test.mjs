@@ -1,10 +1,13 @@
 import { readFile } from 'node:fs/promises'
-import { stripTypeScriptTypes } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { transformWithOxc } from 'vite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 async function sourceModule(relative, configure = code => code) {
-  const code = configure(stripTypeScriptTypes(await readFile(new URL(relative, import.meta.url), 'utf8'), {mode:'transform'}))
+  const file = new URL(relative, import.meta.url)
+  const source = configure(await readFile(file, 'utf8'))
+  const { code } = await transformWithOxc(source, fileURLToPath(file))
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 }
 
@@ -75,4 +78,26 @@ test('legacy event caller may omit the operation key', async t => {
   })
   await api.createEvent(payload)
   assert.equal(headers['Idempotency-Key'], undefined)
+})
+
+test('passport event requests preserve server paging and send comma-separated types only for a combined section', async t => {
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(new URL(url))
+    return new Response(JSON.stringify({items: [], total: 0}), {status: 200})
+  })
+  const context = {import_id: 'case-import', newest_first: true, limit: 30, offset: 30}
+  await api.getAnimalEvents('animal-1', {...context, event_type: 'milk_test'})
+  await api.getAnimalEvents('animal-1', {...context, event_types: ['insemination', 'calving']})
+  assert.equal(requests[0].searchParams.get('event_type'), 'milk_test')
+  assert.equal(requests[0].searchParams.has('event_types'), false)
+  assert.deepEqual(requests[1].searchParams.getAll('event_types'), ['insemination,calving'])
+  assert.equal(requests[1].searchParams.has('event_type'), false)
+  for (const url of requests) {
+    assert.equal(url.pathname, '/api/animals/animal-1/events')
+    assert.equal(url.searchParams.get('import_id'), 'case-import')
+    assert.equal(url.searchParams.get('newest_first'), 'true')
+    assert.equal(url.searchParams.get('limit'), '30')
+    assert.equal(url.searchParams.get('offset'), '30')
+  }
 })
