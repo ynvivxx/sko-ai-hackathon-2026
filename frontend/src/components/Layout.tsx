@@ -2,14 +2,14 @@ import { Activity, BookOpen, CloudUpload, Droplets, LayoutDashboard, LogOut, Men
 import { useState } from 'react'
 import { NavLink, Link, useLocation } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { eventTypesForRole } from '../lib/roles'
+import { eventActionLabel, eventTypesForRole } from '../lib/roles'
 
 const navigation = [
   { to: '/', label: 'Обзор стада', icon: LayoutDashboard },
   { to: '/animals', label: 'Паспорта', icon: BookOpen },
   { to: '/milk-restrictions', label: 'Ограничения по молоку', icon: Droplets },
   { to: '/events', label: 'События', icon: Activity },
-  { to: '/issues', label: 'Качество данных', icon: ShieldAlert },
+  { to: '/issues', label: 'Проверка данных', icon: ShieldAlert },
   { to: '/imports', label: 'Импорт Excel', icon: CloudUpload },
 ]
 
@@ -18,13 +18,6 @@ const roleLabels: Record<string, string> = {
   zootechnician: 'Зоотехник',
   veterinarian: 'Ветеринар',
   manager: 'Руководитель',
-}
-
-const roleGuidance: Record<string, string> = {
-  operator: 'Оператор: проверьте ограничения по молоку перед работой; записи доек добавляйте в «Событиях». Уточнение лечения выполняет ветврач.',
-  veterinarian: 'Ветврач: найдите животное в «Паспортах», откройте «Здоровье» и уточните лечение и ограничения. Исправление идентификации выполняет зоотехник.',
-  zootechnician: 'Зоотехник: в паспорте можно уточнить сведения и источники. Перемещения и воспроизводство записывайте событиями; неоднозначные привязки разбирайте в «Качестве данных».',
-  manager: 'Руководитель: показатели обзора открывают списки животных на ту же дату. В паспорте доступны история и основания; внесение данных выполняют ответственные специалисты.',
 }
 
 export function Brand() {
@@ -60,9 +53,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <button type="button" className="icon-button mobile-menu" aria-label={menuOpen ? 'Закрыть меню' : 'Открыть меню'} aria-expanded={menuOpen} aria-controls="app-navigation" onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? <X size={22} /> : <Menu size={22} />}</button>
           <span className="top-workspace">Молочный комплекс</span><span className="top-divider" aria-hidden="true">/</span><span className="top-page">{currentPage?.label ?? 'BoviID'}</span>
         </div>
-        {canAddEvent && pathname !== '/events' && pathname !== '/animals' && <Link to="/events" className="btn-secondary top-action" onClick={() => setMenuOpen(false)}><Plus size={17} aria-hidden="true" /><span>Добавить событие</span></Link>}
+        {canAddEvent && pathname !== '/events' && pathname !== '/animals' && <Link to="/events" className="btn-secondary top-action" onClick={() => setMenuOpen(false)}><Plus size={17} aria-hidden="true" /><span>{eventActionLabel(user?.role)}</span></Link>}
       </header>
-      <main id="main-content" className="app-content" tabIndex={-1}>{pathname === '/' && <p className="panel p-3 mb-4 text-sm text-text-secondary">{roleGuidance[user?.role ?? '']}</p>}{children}</main>
+      <main id="main-content" className="app-content" tabIndex={-1}>{children}</main>
     </div>
   </div>
 }

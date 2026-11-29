@@ -1,394 +1,267 @@
-import { useState } from 'react'
-import { useQuery, useQueries, useQueryClient, useMutation } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
-import {
-  getProblems, resolveProblem, rebindEvent,
-  getAnimals, getAnimal, getSourceRow,
-  type Problem, type AnimalListItem, type SourceRow,
-  ApiError
-} from '../lib/api'
-import clsx from 'clsx'
-import DataNotice from '../components/DataNotice'
-import { problemGuidance } from '../lib/dataGuidance'
 import { useAuth } from '../contexts/AuthContext'
+import { getAnimal, getAnimals, getProblems, getSourceRow, rebindEvent, resolveProblem, type AnimalListItem, type Problem } from '../lib/api'
+import { animalChoiceLabel, dateLabel, NOT_SPECIFIED } from '../lib/presentation'
+import { maleSexReviewTypes } from '../lib/passportSections'
+import RequestFeedback from '../components/RequestFeedback'
+import SourceRowPanel from '../components/SourceRowPanel'
+import ManualEventDialog, { type ManualEventAction } from '../components/ManualEventDialog'
+import { EventsTable } from '../components/PassportEventSection'
 
-const ISSUE_CODES = [
-  'AMBIGUOUS_REFERENCE',
-  'SHARED_INVENTORY_NUMBER',
-  'IDENTITY_CONFLICT',
-  'INJ_INVENTORY_MISMATCH',
-  'UNRESOLVED_REFERENCE',
-  'MANUAL_RESOLUTION_TRANSFER_AMBIGUOUS',
-  'INVALID_NUMBER',
-]
-
-const CODE_LABEL: Record<string, string> = {
-  AMBIGUOUS_REFERENCE: 'Неоднозначная ссылка',
-  SHARED_INVENTORY_NUMBER: 'Общий инв. №',
-  IDENTITY_CONFLICT: 'Конфликт идентификации',
-  INJ_INVENTORY_MISMATCH: 'ИНЖ не подтверждён',
-  UNRESOLVED_REFERENCE: 'Нет совпадения',
-  MANUAL_RESOLUTION_TRANSFER_AMBIGUOUS: 'Неоднозначный перенос решения',
-  INVALID_NUMBER: 'Проверить число',
+const ISSUE_LABELS: Record<string, string> = {
+  AMBIGUOUS_REFERENCE: 'Несколько кандидатов',
+  AMBIGUOUS_NAME: 'Несколько животных с этой кличкой',
+  SHARED_INVENTORY_NUMBER: 'Общий инвентарный номер',
+  IDENTITY_CONFLICT: 'Идентификаторы расходятся',
+  INJ_INVENTORY_MISMATCH: 'ИНЖ и инвентарный номер расходятся',
+  UNRESOLVED_REFERENCE: 'Животное не найдено',
+  MANUAL_RESOLUTION_TRANSFER_AMBIGUOUS: 'Требуется повторная сверка привязки',
+  CONTRADICTING_REGISTRY_DATA: 'В реестре разные значения',
+  INVALID_NUMBER: 'Число требует проверки',
 }
 
-function codeBadge(code: string) {
-  const label = CODE_LABEL[code] ?? code
-  if (code === 'IDENTITY_CONFLICT' || code === 'INJ_INVENTORY_MISMATCH') {
-    return <span className="badge-err">{label}</span>
-  }
-  if (code === 'MANUAL_RESOLUTION_TRANSFER_AMBIGUOUS' || code === 'AMBIGUOUS_REFERENCE') {
-    return <span className="badge-warn">{label}</span>
-  }
-  return <span className="badge-neutral">{label}</span>
+const BINDING_CODES = new Set([
+  'AMBIGUOUS_REFERENCE', 'AMBIGUOUS_NAME', 'SHARED_INVENTORY_NUMBER', 'IDENTITY_CONFLICT',
+  'INJ_INVENTORY_MISMATCH', 'UNRESOLVED_REFERENCE', 'MANUAL_RESOLUTION_TRANSFER_AMBIGUOUS',
+])
+const SHEETS = ['Реестр', 'Осеменения', 'Отёлы', 'Контрольные дойки', 'Ветжурнал', 'Ветмероприятия', 'Перемещения', 'Выбытие']
+const LIMIT = 50
+
+function issueLabel(code: string, reason?: unknown) {
+  if (reason === 'INCOMPLETE_INJ_PREFIX') return 'Различается префикс ИНЖ'
+  if (reason === 'NAME_ONLY' || reason === 'AMBIGUOUS_NAME') return 'В источнике только кличка'
+  return ISSUE_LABELS[code] ?? 'Требуется сверка'
 }
 
-function explanation(p: Problem) {
-  const reason = p.details?.reason
-  if (reason === 'INCOMPLETE_INJ_PREFIX') return 'Префиксы ИНЖ различаются (T / KZT). Есть кандидат; подтвердите по источнику.'
-  if (reason === 'NAME_ONLY' || reason === 'AMBIGUOUS_NAME' || p.details?.method === 'name') return 'Только кличка. Кандидаты показаны для проверки, связь не назначена.'
-  return p.message.replace(/^Строка\s+\d+:\s*/i, '')
+function isBoundByInj(problem: Problem) {
+  return problem.code === 'SHARED_INVENTORY_NUMBER' && !!problem.animalId && problem.source.sheet !== 'Реестр'
 }
 
-// ---- Animal search component ----
-function AnimalSearch({ onSelect, selectedId }: { onSelect: (a: AnimalListItem) => void; selectedId: string | null }) {
-  const [q, setQ] = useState('')
+function canResolve(role: string | undefined, problem: Problem) {
+  return role === 'zootechnician' && BINDING_CODES.has(problem.code) && problem.source.sheet !== 'Реестр'
+    && problem.source.row != null && !isBoundByInj(problem)
+}
+
+function AnimalSearch({ onSelect, selectedId }: { onSelect: (animal: AnimalListItem) => void; selectedId?: string }) {
+  const [query, setQuery] = useState('')
   const [submitted, setSubmitted] = useState('')
-
-  const { data, isLoading } = useQuery({
+  const animals = useQuery({
     queryKey: ['animal-search', submitted],
     queryFn: () => getAnimals({ search: submitted, limit: 10 }),
     enabled: submitted.length >= 2,
   })
-
-  return (
-    <div className="space-y-2">
-      <label className="label">Найти животное</label>
-      <div className="flex gap-2">
-        <input
-          className="input flex-1"
-          placeholder="Инв. №, ИНЖ, кличка"
-          value={q}
-          onChange={e => setQ(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') setSubmitted(q) }}
-        />
-        <button className="btn-secondary" onClick={() => setSubmitted(q)}>Найти</button>
-      </div>
-      {isLoading && <div className="text-text-muted text-xs">Поиск…</div>}
-      {data?.items && data.items.length === 0 && submitted && (
-        <div className="text-text-muted text-xs">Не найдено</div>
-      )}
-      {data?.items && data.items.length > 0 && (
-        <div className="border border-border rounded overflow-hidden max-h-48 overflow-y-auto">
-          {data.items.map((a: AnimalListItem) => (
-            <div
-              key={a.id}
-              className={clsx(
-                'px-3 py-2 cursor-pointer hover:bg-surface border-b border-border last:border-b-0 text-sm',
-                selectedId === a.id && 'bg-primary-bg',
-              )}
-              onClick={() => onSelect(a)}
-            >
-              <span className="mono font-medium">{a.inventoryNumber ?? '—'}</span>
-              <span className="ml-2 text-text-muted mono text-xs">{a.inj ?? ''}</span>
-              <span className="ml-2 text-text-secondary">{a.name ?? ''}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
+  return <div className="space-y-2">
+    <form className="flex gap-2" role="search" onSubmit={event => { event.preventDefault(); setSubmitted(query.trim()) }}>
+      <input className="input flex-1" aria-label="Найти животное" placeholder="Инв. №, ИНЖ или кличка" value={query} onChange={event => setQuery(event.target.value)} />
+      <button type="submit" className="btn-secondary">Найти</button>
+    </form>
+    {submitted.length === 1 && <p className="text-sm text-text-secondary">Введите хотя бы два символа.</p>}
+    {animals.isLoading && <p role="status">Поиск…</p>}
+    {animals.error && <RequestFeedback message="Не удалось найти животное." error={animals.error} onRetry={() => void animals.refetch()} />}
+    {animals.data?.items.length === 0 && <p>Совпадений нет.</p>}
+    {!!animals.data?.items.length && <ul className="max-h-48 overflow-y-auto rounded border border-border">
+      {animals.data.items.map(animal => <li key={animal.id} className="border-b border-border last:border-0">
+        <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-surface" aria-pressed={selectedId === animal.id} onClick={() => onSelect(animal)}>{animalChoiceLabel(animal)}</button>
+      </li>)}
+    </ul>}
+  </div>
 }
 
-// ---- Resolution slide-in ----
-function Candidates({ ids, selectedId, onSelect }: { ids: string[]; selectedId: string | null; onSelect: (animal: AnimalListItem) => void }) {
+function Candidates({ ids, selectedId, onSelect }: {
+  ids: string[]
+  selectedId?: string
+  onSelect: (id: string, label: string) => void
+}) {
   const queries = useQueries({ queries: ids.map(id => ({ queryKey: ['animal', id], queryFn: () => getAnimal(id) })) })
   if (!ids.length) return null
-  return <div className="space-y-2"><div className="label">Возможные животные — выберите после сверки</div>{queries.map((query, index) => {
-    const p = query.data
-    if (!p) return <p className="text-xs text-text-muted" key={ids[index]}>{query.error ? 'Кандидат недоступен. Используйте поиск ниже.' : 'Загрузка кандидата…'}</p>
-    return <button key={p.id} className={clsx('w-full text-left border rounded p-3', selectedId === p.id ? 'border-primary bg-primary-bg' : 'border-border')} onClick={() => onSelect({ id: p.id, inventoryNumber: p.identity.inventoryNumber, inj: p.identity.inj, name: p.identity.name, sex: p.identity.sex, statusCategory: p.computedState.statusCategory as AnimalListItem['statusCategory'], status: p.computedState.status, currentGroup: p.computedState.currentGroup, missing: p.completeness.missing })}><span className="font-medium">№ {p.identity.inventoryNumber ?? 'не указан'} · {p.identity.name ?? 'без клички'}</span><span className="block mono text-xs mt-1">ИНЖ {p.identity.inj ?? 'не указан'}</span></button>
-  })}</div>
+  return <div className="space-y-2">
+    <h3 className="text-sm font-semibold">Кандидаты</h3>
+    {queries.map((query, index) => {
+      const record = query.data
+      if (!record) return <p className="text-xs text-text-secondary" key={ids[index]}>{query.error ? 'Кандидат недоступен.' : 'Загрузка кандидата…'}</p>
+      const label = animalChoiceLabel({ id: record.id, ...record.identity })
+      return <button type="button" key={record.id} className="btn-secondary w-full text-left" aria-pressed={selectedId === record.id} onClick={() => onSelect(record.id, label)}>{label}</button>
+    })}
+  </div>
 }
 
-function ResolvePanel({ problem, onClose, onDone }: {
+function IssuePanel({ problem, editable, onClose, onSaved }: {
   problem: Problem
+  editable: boolean
   onClose: () => void
-  onDone: () => void
+  onSaved: () => void
 }) {
-  const [selected, setSelected] = useState<AnimalListItem | null>(null)
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => { dialog.current?.showModal() }, [])
+  const [target, setTarget] = useState<{ id: string; label: string } | null>(null)
   const [note, setNote] = useState('')
-  const [err, setErr] = useState<string | null>(null)
   const qc = useQueryClient()
-
-  // Source row
-  const { data: srcRow } = useQuery<SourceRow>({
-    queryKey: ['source-row', problem.sourceRowId],
-    queryFn: () => getSourceRow(problem.sourceRowId!),
-    enabled: !!problem.sourceRowId,
-  })
-
+  const sourceId = problem.source.sourceRowId
+  const source = useQuery({ queryKey: ['source-row', String(sourceId)], queryFn: () => getSourceRow(String(sourceId)), enabled: sourceId != null })
   const mutation = useMutation({
-    mutationFn: async () => {
-      if (!selected) throw new Error('Выберите животное')
-      if (problem.eventId) {
-        await rebindEvent(problem.eventId, selected.id, note)
-      } else {
-        await resolveProblem(problem.id, selected.id, note)
-      }
-    },
-    onSuccess: () => {
-      qc.invalidateQueries()
-      onDone()
-    },
-    onError: (e: unknown) => {
-      if (e instanceof ApiError) {
-        if (e.status === 403) setErr('Подтвердить привязку может зоотехник. Передайте ему исходную строку и описание проблемы.')
-        else setErr(e.message)
-      } else setErr('Ошибка при сохранении')
-    },
+    mutationFn: (animalId: string) => problem.eventId ? rebindEvent(problem.eventId, animalId, note) : resolveProblem(problem.id, animalId, note),
+    onSuccess: async () => { await qc.invalidateQueries(); onSaved() },
   })
-
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
-      <div className="bg-white border-l border-border w-full max-w-[480px] overflow-y-auto flex flex-col">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-border">
-          <span className="text-[15px] font-semibold">Проверка исходной записи</span>
-          <button className="btn-secondary text-xs" onClick={onClose}>Закрыть</button>
-        </div>
-
-        <div className="p-4 space-y-5 flex-1">
-          {/* Problem info */}
-          <div>
-            <div className="label">Проблема</div>
-            <div className="text-sm">{explanation(problem)}</div>
-            <div className="mt-1 flex gap-2 flex-wrap">
-              {codeBadge(problem.code)}
-              {problem.sourceSheet && (
-                <span className="badge-neutral mono text-xs">{problem.sourceSheet} · стр. {problem.sourceRow}</span>
-              )}
-            </div>
-          </div>
-
-          <DataNotice guidance={problemGuidance(problem.code)} />
-
-          {/* Source row values */}
-          {srcRow && (
-            <div>
-              <div className="label">Исходная запись</div>
-              <div className="border border-border rounded overflow-hidden max-h-48 overflow-y-auto">
-                <table className="tbl">
-                  <tbody>
-                    {Object.entries(srcRow.values).slice(0, 20).map(([k, v]) => (
-                      <tr key={k}>
-                        <td className="text-xs text-text-secondary font-medium w-1/2">{k}</td>
-                        <td className="mono text-xs">{v === null ? <span className="text-text-muted">Не указано</span> : String(v)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* Details from problem */}
-          {problem.details && Object.keys(problem.details).length > 0 && (
-            <details>
-              <summary className="text-xs text-text-secondary cursor-pointer">Технические сведения проверки</summary>
-              <pre className="text-xs bg-surface p-2 rounded mono overflow-x-auto">{JSON.stringify(problem.details, null, 2)}</pre>
-            </details>
-          )}
-
-          {/* Animal search */}
-          {problem.code !== 'INVALID_NUMBER' && <><Candidates ids={Array.isArray(problem.details?.candidateAnimalIds) ? problem.details.candidateAnimalIds.map(String).slice(0, 10) : []} selectedId={selected?.id ?? null} onSelect={setSelected} />
-          <AnimalSearch onSelect={setSelected} selectedId={selected?.id ?? null} /></>}
-          {problem.code === 'INVALID_NUMBER' && <p className="text-sm text-text-secondary">Проверьте значение в исходном файле и загрузите исправленную версию. Перепривязка животного не исправляет число.</p>}
-
-          {selected && (
-            <div className="text-xs bg-primary-bg border border-blue-200 rounded px-2 py-1.5">
-              Выбрано: <span className="mono font-medium">{selected.inventoryNumber}</span> {selected.name ?? ''} · <span className="mono">{selected.inj}</span>
-            </div>
-          )}
-
-          {/* Note */}
-          <div>
-            <label className="label">Комментарий (необязательно)</label>
-            <input
-              className="input"
-              value={note}
-              onChange={e => setNote(e.target.value)}
-              placeholder="Пояснение к привязке"
-            />
-          </div>
-
-          {err && (
-            <div className="text-xs text-err-text bg-err-bg border border-err-border rounded px-2 py-1.5">{err}</div>
-          )}
-        </div>
-
-        {problem.code !== 'INVALID_NUMBER' && <div className="p-4 border-t border-border">
-          <button
-            className="btn-primary w-full justify-center"
-            disabled={!selected || mutation.isPending}
-            onClick={() => mutation.mutate()}
-          >
-            {mutation.isPending ? 'Сохранение…' : 'Подтвердить привязку'}
+  const candidateIds = Array.isArray(problem.details?.candidateAnimalIds) ? problem.details.candidateAnimalIds.map(String).slice(0, 10) : []
+  return <dialog ref={dialog} className="source-dialog" aria-labelledby="issue-panel-title" onClose={onClose}
+    onCancel={event => { if (mutation.isPending) event.preventDefault() }}
+    onClick={event => { if (event.target === event.currentTarget && !mutation.isPending) event.currentTarget.close() }}>
+    <div className="source-body">
+      <header className="panel-heading">
+        <h2 id="issue-panel-title">{issueLabel(problem.code, problem.details?.reason)}</h2>
+        <button type="button" className="btn-secondary" disabled={mutation.isPending} onClick={() => dialog.current?.close()}>Закрыть</button>
+      </header>
+      <div className="section-note space-y-4">
+        {problem.source.sheet && <p className="text-sm">{problem.source.sheet}{problem.source.row != null && ' · строка ' + problem.source.row}</p>}
+        {editable && <>
+          <Candidates ids={candidateIds} selectedId={target?.id} onSelect={(id, label) => setTarget({ id, label })} />
+          <AnimalSearch selectedId={target?.id} onSelect={animal => setTarget({ id: animal.id, label: animalChoiceLabel(animal) })} />
+          {target && <p><strong>Выбрано:</strong> {target.label}</p>}
+          <label className="block"><span className="label">Комментарий</span><input className="input" value={note} onChange={event => setNote(event.target.value)} /></label>
+          {mutation.error && <RequestFeedback message="Не удалось подтвердить привязку." error={mutation.error} />}
+          <button type="button" className="btn-primary" disabled={!target || mutation.isPending} onClick={() => { if (target) mutation.mutate(target.id) }}>
+            {mutation.isPending ? 'Сохраняем…' : 'Подтвердить привязку'}
           </button>
-          {mutation.isSuccess && (
-            <div className="mt-2 text-xs text-ok-text bg-ok-bg border border-ok-border rounded px-2 py-1 text-center">
-              Привязка сохранена
-            </div>
-          )}
-        </div>}
+        </>}
+        {sourceId != null && <details className="disclosure">
+          <summary>Исходная запись</summary>
+          {source.isLoading && <p role="status">Загрузка записи…</p>}
+          {source.error && <RequestFeedback message="Не удалось загрузить источник." error={source.error} onRetry={() => void source.refetch()} />}
+          {source.data && <table className="tbl"><tbody>{Object.entries(source.data.values).map(([field, value]) => <tr key={field}>
+            <th scope="row">{field}</th><td>{value == null || value === '' ? NOT_SPECIFIED : String(value)}</td>
+          </tr>)}</tbody></table>}
+        </details>}
+        {problem.resolvedAt && <details className="disclosure"><summary>Решение</summary>
+          <p>{[dateLabel(problem.resolvedAt), problem.resolvedBy].filter(Boolean).join(' · ')}</p>
+          <p>{problem.resolutionNote || 'Основание не указано'}</p>
+        </details>}
+        <details className="disclosure"><summary>Технические подробности</summary>
+          <p>{problem.message}</p><p className="mono text-xs">{problem.code}</p>
+          {!!Object.keys(problem.details ?? {}).length && <pre className="text-xs overflow-x-auto">{JSON.stringify(problem.details, null, 2)}</pre>}
+        </details>
       </div>
     </div>
-  )
+  </dialog>
 }
 
-// ---- Main page ----
-export default function IssuesPage() {
+function SexConflictEvents({ animalId, importId, asOf }: { animalId: string; importId?: string; asOf?: string }) {
+  const [sourceId, setSourceId] = useState<string | null>(null)
+  const [action, setAction] = useState<ManualEventAction | null>(null)
+  const query = useQuery({ queryKey: ['animal', animalId, asOf, importId], queryFn: () => getAnimal(animalId, { import_id: importId, as_of: asOf }) })
+  const record = query.data
+  const items = record?.events?.filter(event => maleSexReviewTypes.includes(event.type)) ?? []
+  return <section className="panel">
+    <div className="panel-heading"><h2>События для сверки с полом животного</h2></div>
+    {query.isPending && <p className="section-note" role="status">Загрузка событий…</p>}
+    {query.error && <div className="section-note"><RequestFeedback message="Не удалось загрузить события." error={query.error} onRetry={() => void query.refetch()} /></div>}
+    {record && <p className="section-note">{animalChoiceLabel({ id: record.id, ...record.identity })}</p>}
+    {items.length > 0 && <EventsTable items={items} milk={false} label="Записи для сверки" onSource={setSourceId} onAction={setAction} />}
+    {record && !items.length && <p className="section-note">Записей для сверки нет.</p>}
+    {sourceId && <SourceRowPanel sourceRowId={sourceId} onClose={() => setSourceId(null)} />}
+    {action && record && <ManualEventDialog action={action} animal={{ id: record.id, ...record.identity }} onClose={() => setAction(null)} onSaved={() => setAction(null)} />}
+  </section>
+}
+
+function IssuesList({ unassignedTreatments, animalId, importId, asOf, initialCode, initialSheet, initialReason }: {
+  unassignedTreatments: boolean
+  animalId?: string
+  importId?: string
+  asOf?: string
+  initialCode: string
+  initialSheet: string
+  initialReason: string
+}) {
   const { user } = useAuth()
-  const [params] = useSearchParams()
-  const unassignedTreatments = params.get('unassigned_treatments') === 'true'
-  const importId = params.get('import_id') || undefined
-  const asOf = params.get('as_of') || undefined
-  const [codeFilter, setCodeFilter] = useState(params.get('code') ?? '')
-  const [sheetFilter, setSheetFilter] = useState(params.get('sheet') ?? '')
-  const [reasonFilter, setReasonFilter] = useState(params.get('reason') ?? '')
-  const [statusFilter, setStatusFilter] = useState<'open' | 'resolved' | ''>('open')
+  const [code, setCode] = useState(initialCode)
+  const [sheet, setSheet] = useState(initialSheet)
+  const [reason, setReason] = useState(initialReason)
+  const [status, setStatus] = useState<'open' | 'resolved' | ''>('open')
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<Problem | null>(null)
-  const LIMIT = 50
-
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['problems', codeFilter, sheetFilter, statusFilter, reasonFilter, offset, importId, asOf, unassignedTreatments],
-    queryFn: () => getProblems({
-      code: codeFilter || undefined,
-      codes: codeFilter ? undefined : ISSUE_CODES.join(','),
-      sheet: sheetFilter || undefined,
-      reason: reasonFilter || undefined,
-      status: statusFilter || undefined,
-      limit: LIMIT,
-      offset,
-      import_id: importId,
-      as_of: asOf,
-      unassigned_treatments: unassignedTreatments || undefined,
-    }),
-  })
-
-  // Filter to only show issue codes
-  const rawItems: Problem[] = data?.items ?? []
-  const items = codeFilter
-    ? rawItems
-    : rawItems.filter(p => ISSUE_CODES.includes(p.code))
-
-  const total = data?.total ?? 0
-
-  return (
-    <div className="max-w-[1360px] space-y-4">
-      {unassignedTreatments && <div className="panel p-3"><h2>Сверка непривязанных лечений</h2><p>Показаны замечания только к активным лечениям без подтверждённого животного на выбранную дату. Замечаний у одной записи может быть несколько.</p>{data && <p>Записей лечения: {data.relatedTreatmentCount ?? 0} · замечаний по выбранным фильтрам: {data.total}</p>}<Link to="/issues" className="text-action">Все вопросы к данным</Link></div>}
-      <div className="panel p-4 space-y-2">
-        <h1 className="text-[18px] font-semibold">Проверка данных</h1>
-        <p className="text-sm text-text-secondary">Здесь отдельно показаны связи, требующие подтверждения, и предупреждения о значениях. Исходные строки сохранены. Несколько записей могут относиться к одному номеру животного.</p>
-        <p className="text-xs text-text-muted">Количество предупреждений не равно числу животных. Привязка к животному не подтверждает правильность остальных данных.</p>
-      </div>
-      {!!data?.groups?.length && <div className="panel p-3"><div className="label mb-2">По источникам и причинам · нажмите для отбора записей</div><div className="grid grid-cols-1 lg:grid-cols-3 gap-2">{data.groups.map(g => <button key={`${g.code}-${g.sheet}-${g.reason}`} className={clsx('border rounded p-2 text-left text-xs', sheetFilter === g.sheet && codeFilter === g.code && reasonFilter === (g.reason ?? '') ? 'border-primary bg-primary-bg' : 'border-border')} onClick={() => { setCodeFilter(g.code); setSheetFilter(g.sheet ?? ''); setReasonFilter(g.reason ?? ''); setOffset(0) }}><span className="font-medium">{g.reason === 'INCOMPLETE_INJ_PREFIX' ? 'Различается префикс ИНЖ' : g.reason === 'AMBIGUOUS_NAME' || g.reason === 'NAME_ONLY' ? 'Только кличка — проверить кандидатов' : CODE_LABEL[g.code] ?? g.code} · {g.count.toLocaleString('ru-RU')}</span><span className="block text-text-secondary mt-1">{g.sheet ?? 'Без листа'}{g.referenceCount > 0 ? ` · ${g.referenceCount} разных ссылок` : ''}</span></button>)}</div></div>}
-      {/* Filter */}
-      <div className="panel p-3 flex gap-3 items-end flex-wrap">
-        <div>
-          <label className="label">Тип проблемы</label>
-          <select
-            className="select w-64 max-w-full"
-            value={codeFilter}
-            onChange={e => { setCodeFilter(e.target.value); setReasonFilter(''); setOffset(0) }}
-          >
-            <option value="">Все типы</option>
-            {ISSUE_CODES.map(c => (
-              <option key={c} value={c}>{CODE_LABEL[c]}</option>
-            ))}
-          </select>
-        </div>
-        <div><label className="label">Лист</label><select className="select" value={sheetFilter} onChange={e => { setSheetFilter(e.target.value); setReasonFilter(''); setOffset(0) }}><option value="">Все листы</option>{['Реестр', 'Осеменения', 'Отёлы', 'Контрольные дойки', 'Ветжурнал', 'Ветмероприятия', 'Перемещения', 'Выбытие'].map(s => <option key={s}>{s}</option>)}</select></div>
-        <div><label className="label">Состояние проверки</label><select className="select" value={statusFilter} onChange={e => { setStatusFilter(e.target.value as typeof statusFilter); setOffset(0) }}><option value="open">Требуют проверки</option><option value="resolved">Решены</option><option value="">Все</option></select></div>
-        <button className="btn-secondary" onClick={() => { setCodeFilter(''); setSheetFilter(''); setReasonFilter(''); setOffset(0) }}>Сбросить отбор</button>
-        <button className="btn-secondary" onClick={() => refetch()}>Обновить</button>
-      </div>
-
-      {/* Table */}
-      <div className="panel scroll-table">
-        {isLoading && <div className="p-4 text-text-muted text-sm">Загрузка…</div>}
-        {error && (
-          <div className="p-4 space-y-2">
-            <div className="text-err-text text-sm">Ошибка загрузки</div>
-            <button className="btn-secondary text-xs" onClick={() => refetch()}>Повторить</button>
-          </div>
-        )}
-        {!isLoading && !error && items.length === 0 && (
-          <div className="p-4 text-text-muted text-sm">Конфликтов не найдено</div>
-        )}
-        {items.length > 0 && (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>Код</th>
-                <th>Сообщение</th>
-                <th>Лист</th>
-                <th>Строка</th>
-                <th>Статус</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map(p => (
-                <tr key={p.id} className={selected?.id === p.id ? 'selected' : ''}>
-                  <td>{codeBadge(p.code)}</td>
-                  <td className="max-w-[430px] text-sm"><div>{explanation(p)}</div>{!!(p.details?.rawRef ?? p.details?.injKey) && <div className="mono text-xs text-text-muted mt-1">В источнике: {String(p.details?.injKey ?? p.details?.rawRef)}</div>}</td>
-                  <td className="mono text-xs">{p.sourceSheet ?? '—'}</td>
-                  <td className="mono text-xs">{p.sourceRow ?? '—'}</td>
-                  <td>
-                    {p.code === 'SHARED_INVENTORY_NUMBER' && p.animalId && p.sourceSheet !== 'Реестр'
-                      ? <span className="badge-neutral">Связь определена по ИНЖ</span>
-                      : p.resolvedAt
-                      ? <span className="badge-ok">Решено</span>
-                      : <span className="badge-warn">Открыто</span>
-                    }
-                  </td>
-                  <td>
-                    {(p.sourceSheet === 'Реестр' || p.code === 'SHARED_INVENTORY_NUMBER') && p.animalId ? <Link className="btn-secondary text-xs" to={`/animals?animalId=${p.animalId}`}>Открыть паспорт</Link> : <button
-                      className="btn-secondary text-xs py-0 h-7"
-                      disabled={(user?.role !== 'zootechnician' && p.code !== 'INVALID_NUMBER') || p.sourceSheet === 'Реестр'}
-                      title={p.sourceSheet === 'Реестр' ? 'Это проблема реестра. Проверьте сведения в паспорте; привязка события её не исправляет.' : undefined}
-                      onClick={() => setSelected(p)}
-                    >
-                      {p.sourceSheet === 'Реестр' ? 'Проверить реестр' : p.code === 'INVALID_NUMBER' ? 'Источник' : 'Разобрать'}
-                    </button>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      {/* Pagination */}
-      <div className="flex items-center justify-between text-xs text-text-muted">
-        <span>
-          {total > 0 ? `${offset + 1}–${Math.min(offset + LIMIT, total)} из ${total}` : ''}
-          {!codeFilter && ' (только проблемные коды)'}
-        </span>
-        <div className="flex gap-1">
-          <button className="btn-secondary text-xs py-0 h-7" onClick={() => setOffset(o => Math.max(0, o - LIMIT))} disabled={offset === 0}>←</button>
-          <button className="btn-secondary text-xs py-0 h-7" onClick={() => setOffset(o => o + LIMIT)} disabled={offset + LIMIT >= total}>→</button>
-        </div>
-      </div>
-
-      {selected && (
-        <ResolvePanel
-          problem={selected}
-          onClose={() => setSelected(null)}
-          onDone={() => setSelected(null)}
-        />
-      )}
+  const [saved, setSaved] = useState(false)
+  const filters = {
+    code: code || undefined, codes: !code ? Object.keys(ISSUE_LABELS).join(',') : undefined, sheet: sheet || undefined,
+    reason: reason || undefined, status: status || undefined, import_id: importId, animal_id: animalId,
+    as_of: asOf, unassigned_treatments: unassignedTreatments || undefined, limit: LIMIT, offset,
+  }
+  const query = useQuery({ queryKey: ['problems', filters], queryFn: () => getProblems(filters) })
+  const data = query.data
+  function filter(kind: string, source: string, cause = '') {
+    setCode(kind)
+    setSheet(source)
+    setReason(cause)
+    setOffset(0)
+  }
+  return <>
+    <div className="panel issue-filters">
+      <label><span className="label">Тип</span><select className="select" value={code} onChange={event => filter(event.target.value, sheet)}>
+        <option value="">Все типы</option>{Object.entries(ISSUE_LABELS).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+      </select></label>
+      <label><span className="label">Лист</span><select className="select" value={sheet} onChange={event => filter(code, event.target.value)}>
+        <option value="">Все листы</option>{SHEETS.map(item => <option key={item}>{item}</option>)}
+      </select></label>
+      <label><span className="label">Состояние</span><select className="select" value={status} onChange={event => { setStatus(event.target.value as typeof status); setOffset(0) }}>
+        <option value="open">Требуют проверки</option><option value="resolved">Решены</option><option value="">Все</option>
+      </select></label>
+      <button type="button" className="btn-secondary" onClick={() => { filter('', ''); setStatus('open') }}>Сбросить отбор</button>
+      {!!data?.groups?.length && <details className="disclosure issue-groups"><summary>По листам и причинам</summary>
+        <div>{data.groups.map(group => <button type="button" className="btn-secondary" key={JSON.stringify([group.code, group.sheet, group.reason])}
+          aria-pressed={group.code === code && group.sheet === sheet && (group.reason ?? '') === reason}
+          onClick={() => filter(group.code, group.sheet ?? '', group.reason ?? '')}>
+          {issueLabel(group.code, group.reason)} · {group.sheet || 'Без листа'} · {group.count.toLocaleString('ru-RU')}
+        </button>)}</div>
+      </details>}
+      {reason && <p className="text-sm">{issueLabel(code, reason)}</p>}
     </div>
-  )
+    {saved && <p className="manual-event-notice" role="status">Привязка сохранена.</p>}
+    {query.isLoading && <p className="panel section-note" role="status">Загрузка замечаний…</p>}
+    {query.error && <div className="panel section-note"><RequestFeedback message="Не удалось загрузить замечания." error={query.error} onRetry={() => void query.refetch()} /></div>}
+    {data && <section className="panel scroll-table" aria-label="Замечания">
+      <div className="panel-heading"><p>{unassignedTreatments && 'Лечений: ' + (data.relatedTreatmentCount ?? 0) + ' · '}Замечаний: {data.total.toLocaleString('ru-RU')}</p></div>
+      {!data.items.length ? <p className="section-note">По выбранным условиям замечаний нет.</p> : <table className="tbl">
+        <thead><tr><th scope="col">Что проверить</th><th scope="col">Лист</th><th scope="col">Состояние</th><th scope="col"><span className="sr-only">Действия</span></th></tr></thead>
+        <tbody>{data.items.map(problem => {
+          const rawRef = problem.details?.injKey ?? problem.details?.invKey ?? problem.details?.rawRef
+          const bound = isBoundByInj(problem)
+          const editable = canResolve(user?.role, problem)
+          const link = problem.animalId && '/animals?' + new URLSearchParams({ animalId: problem.animalId, ...(importId ? { import_id: importId } : {}), ...(asOf ? { as_of: asOf } : {}) })
+          return <tr key={problem.id}>
+            <td><strong>{issueLabel(problem.code, problem.details?.reason)}</strong>{rawRef != null && rawRef !== '' && <small className="block text-text-secondary">{String(rawRef)}</small>}</td>
+            <td>{problem.source.sheet || NOT_SPECIFIED}</td>
+            <td>{bound ? <span className="badge-neutral">Связь по ИНЖ</span> : problem.resolvedAt ? <span className="badge-ok">Решено</span> : <span className="badge-warn">Открыто</span>}</td>
+            <td><div className="issue-actions">
+              <button type="button" className="text-action" onClick={() => { setSaved(false); setSelected(problem) }}>{editable ? (problem.resolvedAt ? 'Изменить привязку' : 'Разобрать') : 'Подробнее'}</button>
+              {link && (problem.source.sheet === 'Реестр' || bound) && <Link className="text-action" to={link}>Паспорт</Link>}
+            </div></td>
+          </tr>
+        })}</tbody>
+      </table>}
+    </section>}
+    {data && (offset > 0 || data.total > LIMIT) && <div className="pager">
+      <span>{offset + 1}–{Math.min(offset + LIMIT, data.total)} из {data.total}</span>
+      <div><button type="button" className="btn-secondary" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - LIMIT))}>Назад</button>
+        <button type="button" className="btn-secondary" disabled={offset + LIMIT >= data.total} onClick={() => setOffset(offset + LIMIT)}>Далее</button></div>
+    </div>}
+    {selected && <IssuePanel problem={selected} editable={canResolve(user?.role, selected)} onClose={() => setSelected(null)} onSaved={() => { setSelected(null); setSaved(true) }} />}
+  </>
+}
+
+export default function IssuesPage() {
+  const [params] = useSearchParams()
+  const animalId = params.get('animal_id') || undefined
+  const importId = params.get('import_id') || undefined
+  const asOf = params.get('as_of') || undefined
+  const sexReview = animalId && params.get('sex_review') === 'true'
+  const unassignedTreatments = params.get('unassigned_treatments') === 'true'
+  return <div className="max-w-[1360px] space-y-4">
+    <header className="page-heading">
+      <h1>{unassignedTreatments ? 'Непривязанные лечения' : 'Проверка данных'}</h1>
+      {(unassignedTreatments || animalId) && <Link className="text-action" to="/issues">Все замечания</Link>}
+    </header>
+    {sexReview && <SexConflictEvents animalId={animalId} importId={importId} asOf={asOf} />}
+    {!sexReview && <IssuesList key={params.toString()} animalId={animalId} importId={importId} asOf={asOf} unassignedTreatments={unassignedTreatments}
+      initialCode={params.get('code') ?? ''} initialSheet={params.get('sheet') ?? ''} initialReason={params.get('reason') ?? ''} />}
+  </div>
 }

@@ -9,8 +9,8 @@ async function loadModule(path) {
   return import('data:text/javascript;base64,' + Buffer.from(javaScript).toString('base64'))
 }
 
-const { eventPageMatches, passportTab } = await loadModule('../src/lib/passportSections.ts')
-const { eventFacts, milkValues } = await loadModule('../src/lib/presentation.ts')
+const { eventPageMatches, maleSexReviewTypes, passportTab, passportTabs } = await loadModule('../src/lib/passportSections.ts')
+const { eventFacts, eventFieldLabel, milkValues } = await loadModule('../src/lib/presentation.ts')
 
 test('overview is the default tab and all sections keep their event types', () => {
   assert.equal(passportTab(null).key, 'overview')
@@ -32,6 +32,14 @@ test('history rejects a page containing events outside the tab', () => {
   assert.equal(eventPageMatches(onePage, []), true)
 })
 
+test('a confirmed male omits its inapplicable tabs but keeps the source event types available for review', () => {
+  assert.deepEqual(passportTabs(true).map(tab => tab.key), ['overview', 'health', 'movements', 'all'])
+  assert.equal(passportTab('milk', true).key, 'overview')
+  assert.equal(passportTab('reproduction', true).key, 'overview')
+  assert.equal(passportTab('reproduction').key, 'reproduction')
+  assert.deepEqual(maleSexReviewTypes, ['milk_test', 'insemination', 'calving'])
+})
+
 test('milk keeps zero, leaves normalized missing values blank, and flags invalid input', () => {
   const event = {
     type: 'milk_test',
@@ -45,6 +53,8 @@ test('milk keeps zero, leaves normalized missing values blank, and flags invalid
   assert.deepEqual(cells.map(({ text }) => text), ['0', 'Требует проверки', 'Не указано', '12,5', 'Не указано'])
   assert.equal(cells[1].issue.rawValue, 'oops')
   assert.equal(cells[2].missing, true)
+  assert.deepEqual(eventFacts(event, true).find(([label]) => label === 'Жир'), ['Жир', 'Требует проверки'])
+  assert.equal(eventFieldLabel('milk_test', 'Fat (%)'), 'Жир')
   assert.deepEqual(eventFacts(event, true).find(([label]) => label === 'Белок'), ['Белок', 'Не указано'])
 })
 

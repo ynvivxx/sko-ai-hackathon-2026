@@ -4,6 +4,7 @@ import { X } from 'lucide-react'
 import { ApiError, reviewMilkTreatment, type MilkFacts, type MilkTreatment } from '../lib/api'
 import { formatMilkTime, readMilkFacts, treatmentMilkFacts, mergeMilkFacts, MILK_FACT_LABELS } from '../lib/milkRestrictions'
 import MilkWithdrawalFields from './MilkWithdrawalFields'
+import RequestFeedback from './RequestFeedback'
 
 export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }: {
   treatment: MilkTreatment
@@ -80,8 +81,8 @@ export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }
         <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => dialog.current?.close()}><X size={20} aria-hidden="true" /></button>
       </header>
       <form className="manual-event-dialog-body manual-event-form" onSubmit={submit}>
-        {refreshed && <div role="status" className="event-form-warning">Сведения перечитаны. Неизменённые поля обновлены с сервера, ваши изменения сохранены. При расхождении одного поля выберите значение. Проверьте результат и сохраните явно.
-          {record.review && <p>Последнее уточнение: {record.review.reviewedBy} · {formatMilkTime(record.review.reviewedAt)}{record.basis ? ' · ' + record.basis : ''}</p>}
+        {refreshed && <div role="status" className="event-form-warning">Запись обновлена. Ваш ввод сохранён в форме.
+          {record.review && <details className="disclosure"><summary>Последнее уточнение</summary><p>{record.review.reviewedBy} · {formatMilkTime(record.review.reviewedAt)}{record.basis ? ' · ' + record.basis : ''}</p></details>}
         </div>}
         {collisions.map(item => <div className="event-form-warning" key={item.key} role="group" aria-label={'Конфликт: ' + MILK_FACT_LABELS[item.key]}>
           <p><strong>{MILK_FACT_LABELS[item.key]}</strong> изменено вами и другим сотрудником.</p>
@@ -97,8 +98,8 @@ export default function MilkReviewDialog({ treatment, reread, onClose, onSaved }
         </div>)}
         <fieldset key={formKey} disabled={busy || conflict || collisions.length > 0}><MilkWithdrawalFields initial={draft} required /></fieldset>
         {fieldError && <p role="alert" className="event-form-error">{fieldError}</p>}
-        {save.error && <p role="alert" className="event-form-error">{conflict ? 'Запись уже изменил другой сотрудник. Нажмите «Перечитать запись»: ваши изменения будут сопоставлены с актуальными сведениями.' : save.error.message}</p>}
-        {load.error && <p role="alert" className="event-form-error">Не удалось перечитать запись. {load.error.message}</p>}
+        {save.error && <RequestFeedback message="Уточнение не сохранено." error={save.error} />}
+        {load.error && <RequestFeedback message="Не удалось перечитать запись." error={load.error} />}
         <div className="manual-event-footer">
           {conflict && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
             if (locked.current) return

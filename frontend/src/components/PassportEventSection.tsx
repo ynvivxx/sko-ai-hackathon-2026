@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import DataNotice from './DataNotice'
-import { problemGuidance } from '../lib/dataGuidance'
+import RequestFeedback from './RequestFeedback'
 import { useQuery } from '@tanstack/react-query'
 import { FileSpreadsheet, History, TriangleAlert } from 'lucide-react'
 import { getAnimalEvents, type EventItem } from '../lib/api'
@@ -9,7 +8,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { canChangeEvent } from '../lib/roles'
 import ManualEventDialog, { type ManualEventAction } from './ManualEventDialog'
 import { eventPageMatches, type PassportEventTab } from '../lib/passportSections'
-import { dateLabel, EVENT_LABELS, eventFacts, eventNumericIssues, MILK_COLUMNS, milkValues, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
+import { dateLabel, EVENT_LABELS, eventFacts, eventFieldLabel, eventNumericIssues, MILK_COLUMNS, milkValues, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 
 const EVENTS_PER_PAGE = 30
 const number = new Intl.NumberFormat('ru-RU')
@@ -29,27 +28,19 @@ function EventProvenance({ event, onSource, role, onAction }: {
   const confirmed = !!(confirmation || confirmedBy || confirmedAt || (!manual && event.resolutionMethod === 'manual'))
   const issues = eventNumericIssues(event)
   const recordWarnings = Array.isArray(event.data?.recordWarnings) ? event.data.recordWarnings as Array<{ code: string; message: string }> : []
+  const needsReview = issues.length > 0 || recordWarnings.length > 0
 
   return <div className="event-table-source">
     <span className="event-source-label">{manual ? 'Внесено сотрудником' : imported ? 'Из Excel' : NOT_SPECIFIED}</span>
-    {event.recordStatus === 'cancelled' && <div>
-      <span className="badge-warn">Отменено</span>
-      {event.cancellationNote && <p className="event-source-note">{event.cancellationNote}</p>}
-    </div>}
-    {event.createdBy && <span className="event-source-note">Внёс: {event.createdBy}</span>}
-    {source?.sourceRowId != null && <button className="text-action event-open-source" type="button" onClick={() => onSource(String(source.sourceRowId))}><FileSpreadsheet size={15} aria-hidden="true" />Исходная запись</button>}
-    {confirmed && <div className="event-source-note">
-      <span>Связь подтверждена вручную</span>
-      {(confirmedBy || confirmedAt) && <span>{[confirmedBy, confirmedAt && dateLabel(confirmedAt)].filter(Boolean).join(' · ')}</span>}
-      {confirmation?.resolutionNote && <span>{confirmation.resolutionNote}</span>}
-    </div>}
-    {issues.length > 0 && <details className="event-check">
-      <summary><TriangleAlert size={14} aria-hidden="true" />Проверить показатели ({issues.length})</summary>
-      <DataNotice guidance={problemGuidance('INVALID_NUMBER')} /><ul>{issues.map((issue, index) => <li key={index}>{issue.field}: {String(issue.rawValue ?? NOT_SPECIFIED)}{issue.message && ' · ' + issue.message}</li>)}</ul>
-    </details>}
-    {recordWarnings.length > 0 && <details className="event-check">
-      <summary><TriangleAlert size={14} aria-hidden="true" />Предупреждения о записи</summary>
-      {recordWarnings.map(warning => <DataNotice key={warning.code} guidance={{title:warning.message,meaning:'Этот факт сохранён с предупреждением: порядок или полноту истории нельзя подтвердить автоматически.',next:manual ? 'Сверьте даты и историю животного. Ошибочное ручное событие можно исправить или отменить через действия записи; при отсутствии прав обратитесь к ответственному специалисту.' : 'Откройте исходную запись и сверьте её с историей животного. Исправление первоисточника выполняется с повторным импортом.',owner:['treatment','vet_activity'].includes(event.type) ? 'Ветврач' : event.type === 'milk_test' ? 'Оператор или зоотехник' : 'Зоотехник',level:'review'}} />)}
+    {event.recordStatus === 'cancelled' && <span className="badge-warn">Отменено</span>}
+    {(source?.sourceRowId != null || confirmed || event.createdBy || event.cancellationNote || needsReview) && <details className="disclosure event-source-note">
+      <summary>{needsReview ? <><TriangleAlert size={14} aria-hidden="true" /> Сведения требуют проверки</> : 'Источник и основание'}</summary>
+      {source?.sourceRowId != null && <button className="text-action event-open-source" type="button" onClick={() => onSource(String(source.sourceRowId))}><FileSpreadsheet size={15} aria-hidden="true" />Исходная запись</button>}
+      {event.createdBy && <p>Внёс: {event.createdBy}</p>}
+      {event.cancellationNote && <p>Основание отмены: {event.cancellationNote}</p>}
+      {confirmed && <p>Связь подтверждена вручную{[confirmedBy, confirmedAt && dateLabel(confirmedAt), confirmation?.resolutionNote].filter(Boolean).map(part => ' · ' + part).join('')}</p>}
+      {issues.length > 0 && <ul>{issues.map((issue, index) => <li key={index}>{eventFieldLabel(event.type, issue.field)} · {String(issue.rawValue ?? NOT_SPECIFIED)}{issue.message && ' · ' + issue.message}</li>)}</ul>}
+      {recordWarnings.map(warning => <p key={warning.code}>{warning.message}</p>)}
     </details>}
     {manual && <div className="manual-event-actions">
       {canChangeEvent(role, event) && <>
@@ -76,7 +67,7 @@ export function EventsTable({ items, milk, label, onSource, role, onAction }: {
         {milk ? MILK_COLUMNS.map(({ label, unit }) => <th scope="col" className="event-number" key={label}>{label} <span>{unit}</span></th>) : <>
           <th scope="col">Событие</th><th scope="col">Сведения</th>
         </>}
-        <th scope="col">Источник и проверка</th>
+        <th scope="col">Запись</th>
       </tr></thead>
       <tbody>{items.map(event => <tr key={event.id} className={event.recordStatus === 'cancelled' ? 'cancelled-event-row' : undefined}>
         <td className="event-table-date">{event.date ? <time dateTime={event.date}>{dateLabel(event.date)}</time> : <span className="text-text-muted">{NOT_SPECIFIED}</span>}</td>
@@ -132,11 +123,10 @@ export default function PassportEventSection({ animal, importId, asOf, tab, offs
             return next
           })
         }}><option value="as_of">На дату среза{asOf ? ' · ' + dateLabel(asOf) : ''}</option><option value="all">Вся история</option></select></label>
-        {page && <p>{fullHistory ? 'Вся история, включая поздние и недатированные записи.' : 'Только датированные события не позже выбранной даты; недатированные доступны во всей истории.'} Отменённые записи обозначены отдельно.</p>}
       </div>
     </div>
     {query.isLoading && <p className="section-note" role="status">Загрузка событий…</p>}
-    {query.error && <div className="section-note"><p role="alert" className="text-err-text">Не удалось загрузить события. {query.error.message}</p><button className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
+    {query.error && <div className="section-note"><RequestFeedback message="Не удалось загрузить события." error={query.error} onRetry={() => void query.refetch()} /></div>}
     {invalidPage && <div className="section-note"><p role="alert" className="text-err-text">Сервер вернул события вне выбранного раздела.</p><button className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
     {notice && <p className="manual-event-notice" role="status">{notice}</p>}
     {page && page.items.length > 0 && <EventsTable items={page.items} label={tab.label} milk={tab.key === 'milk'} onSource={onSource}

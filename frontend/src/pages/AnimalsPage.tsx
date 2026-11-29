@@ -1,41 +1,42 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { BookOpen, ClipboardList, Pencil, Plus, Search, Tag, TriangleAlert, X } from 'lucide-react'
+import { BookOpen, ClipboardList, Pencil, Plus, Search, Tag, TriangleAlert } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
-import { getAnimals, getAnimal, getSourceRow } from '../lib/api'
+import { getAnimals, getAnimal, getHerdSummary, getImports } from '../lib/api'
 import { dateLabel, FIELD_LABELS, NOT_SPECIFIED } from '../lib/presentation'
-import { eventTypesForAnimal, sexCategory } from '../lib/roles'
+import { eventActionLabel, eventTypesForAnimal, sexCategory } from '../lib/roles'
 import { useAuth } from '../contexts/AuthContext'
 import PassportEventSection from '../components/PassportEventSection'
 import PassportMilkRestrictions from '../components/PassportMilkRestrictions'
-import { PASSPORT_TABS, passportTab, type PassportTab } from '../lib/passportSections'
+import { maleSexReviewTypes, passportTab, passportTabs, type PassportTab } from '../lib/passportSections'
 import PassportEditor from '../components/PassportEditor'
 import LactationsPanel from '../components/LactationsPanel'
-import DataNotice from '../components/DataNotice'
-import { missingGuidance, missingSummary, problemGuidance } from '../lib/dataGuidance'
 import RegistryEmptyState from '../components/RegistryEmptyState'
+import RequestFeedback from '../components/RequestFeedback'
+import SourceRowPanel from '../components/SourceRowPanel'
 
 const PAGE_SIZE = 30
 const statusLabels: Record<string, string> = { active: 'В стаде', exited: 'Выбыло', unknown: 'Статус не определён' }
 function PassportTabs({ tab, onTab, male }: { tab: PassportTab; onTab: (key: PassportTab['key']) => void; male: boolean }) {
+  const tabs = passportTabs(male)
   return <div className="panel passport-tabs" role="tablist" aria-label="Разделы паспорта" onKeyDown={event => {
-    const current = PASSPORT_TABS.indexOf(tab)
+    const current = tabs.indexOf(tab)
     const next = {
-      ArrowLeft: (current + PASSPORT_TABS.length - 1) % PASSPORT_TABS.length,
-      ArrowRight: (current + 1) % PASSPORT_TABS.length,
+      ArrowLeft: (current + tabs.length - 1) % tabs.length,
+      ArrowRight: (current + 1) % tabs.length,
       Home: 0,
-      End: PASSPORT_TABS.length - 1,
+      End: tabs.length - 1,
     }[event.key]
     if (next === undefined) return
     event.preventDefault()
-    const key = PASSPORT_TABS[next].key
+    const key = tabs[next].key
     event.currentTarget.querySelector<HTMLButtonElement>('#passport-tab-' + key)?.focus()
     onTab(key)
   }}>
-    {PASSPORT_TABS.map(item => <button key={item.key} id={'passport-tab-' + item.key} type="button" role="tab"
+    {tabs.map(item => <button key={item.key} id={'passport-tab-' + item.key} type="button" role="tab"
       aria-selected={item.key === tab.key} aria-controls="passport-section" tabIndex={item.key === tab.key ? 0 : -1} onClick={() => onTab(item.key)}>
-      {item.label}{male && ['milk','reproduction'].includes(item.key) ? ' · не применимо' : ''}
+      {item.label}
     </button>)}
   </div>
 }
@@ -44,29 +45,7 @@ function Status({ category }: { category: string }) {
   return <span className={'animal-status status-' + category}><span aria-hidden="true" />{statusLabels[category] ?? statusLabels.unknown}</span>
 }
 
-function SourceRowPanel({ sourceRowId, onClose }: { sourceRowId: string; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => { dialog.current?.showModal() }, [])
-  const query = useQuery({ queryKey: ['source-row', sourceRowId], queryFn: () => getSourceRow(sourceRowId) })
-
-  return <dialog ref={dialog} className="source-dialog" aria-labelledby="source-row-title" onClose={onClose} onClick={event => {
-    if (event.currentTarget === event.target) event.currentTarget.close()
-  }}>
-    <div className="source-body">
-      <div className="panel-heading"><h2 id="source-row-title">Исходная запись</h2><button className="icon-button" aria-label="Закрыть исходную запись" onClick={() => dialog.current?.close()}><X size={20} aria-hidden="true" /></button></div>
-      {query.isLoading && <p className="section-note" role="status">Загрузка записи…</p>}
-      {query.error && <div className="section-note"><p role="alert" className="text-err-text">{query.error.message}</p><button className="btn-secondary mt-3" onClick={() => void query.refetch()}>Повторить</button></div>}
-      {query.data && <div className="section-note">
-        <p className="mb-3">Лист «{query.data.sheet}» · строка {query.data.physicalRow}</p>
-        <table className="tbl"><tbody>{Object.entries(query.data.values).map(([field, value]) => <tr key={field}>
-          <th scope="row">{field}</th><td>{value == null || value === '' ? 'Не указано' : String(value)}</td>
-        </tr>)}</tbody></table>
-      </div>}
-    </div>
-  </dialog>
-}
-
-function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEventOffset }: {
+function PassportPanel({ animalId, asOf, importId, tab: requestedTab, eventOffset, onTab, onEventOffset }: {
   animalId: string
   asOf?: string
   importId?: string
@@ -77,101 +56,113 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
 }) {
   const { user } = useAuth()
   const [editing, setEditing] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [currentDay] = useState(() => new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10))
   const [sourceRowId, setSourceRowId] = useState<string | null>(null)
   const passportQuery = useQuery({ queryKey: ['animal', animalId, asOf, importId], queryFn: () => getAnimal(animalId, { as_of: asOf, import_id: importId }) })
+  const needsActiveImport = !!importId && (user?.role === 'zootechnician' || user?.role === 'veterinarian')
+  const importsQuery = useQuery({ queryKey: ['imports'], queryFn: getImports, enabled: needsActiveImport })
+  const listedActive = importsQuery.data?.find(item => item.isActive)?.id
+  const herdQuery = useQuery({ queryKey: ['herd', undefined], queryFn: () => getHerdSummary({}), enabled: needsActiveImport && importsQuery.isSuccess && !listedActive })
+  const activeImportId = listedActive ?? herdQuery.data?.importId
+  const currentImport = !importId || activeImportId === importId
+  const importCheckError = needsActiveImport ? (importsQuery.error ?? (listedActive ? null : herdQuery.error)) : null
+  const importCheckComplete = !needsActiveImport || !!activeImportId
   if (passportQuery.isLoading) return <p className="panel section-note" role="status">Загрузка паспорта…</p>
-  if (passportQuery.error) return <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось получить паспорт. {passportQuery.error.message}</p><button className="btn-secondary mt-3" onClick={() => void passportQuery.refetch()}>Повторить</button></div>
+  if (passportQuery.error) return <div className="panel section-note"><RequestFeedback message="Не удалось получить паспорт." error={passportQuery.error} onRetry={() => void passportQuery.refetch()} /></div>
   const passport = passportQuery.data
   if (!passport) return null
 
   const { identity, computedState: state } = passport
-  const male = sexCategory(identity.sex) === 'male'
-  const currentDay = new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().slice(0,10)
-  const canEdit = user?.role === 'zootechnician' && (!asOf || asOf === currentDay)
+  const male = sexCategory(identity.sex) === 'male' && !identity.conflicts?.sex && !identity.conflicts?.['Пол']
+  const tab = passportTab(requestedTab.key, male)
+  const animal = { id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }
+  const canEdit = user?.role === 'zootechnician' && currentImport && (!asOf || asOf === currentDay)
   const canAddEvent = eventTypesForAnimal(user?.role, identity.sex).length > 0
-  const missing = passport.completeness.missing
   const corrections = identity.corrections ?? []
   const conflicts = Object.entries(identity.conflicts ?? {})
-  const invalidNumbers = passport.problems.filter(problem => problem.code === 'INVALID_NUMBER')
+  const identityConflicts = conflicts.filter(([field]) => ['inventory_number', 'Инвентарный номер', 'Инв. №', 'inj', 'ИНЖ', 'sex', 'Пол'].includes(field))
+  const editableConflict = identityConflicts.some(([field]) => !['inj', 'ИНЖ'].includes(field))
+  const otherConflicts = conflicts.filter(conflict => !identityConflicts.includes(conflict))
+  const maleEventConflict = male && passport.events?.some(event => maleSexReviewTypes.includes(event.type))
+  const checkUrl = '/issues?' + new URLSearchParams({ animal_id: animal.id, ...(importId ? { import_id: importId } : {}), ...(asOf ? { as_of: asOf } : {}) })
+  const hasDetails = !!(state.historicalNote || state.contradictions.length || otherConflicts.length || passport.registrySources?.length || passport.problems.some(problem => problem.code === 'INVALID_NUMBER') || passport.parentReferences?.mother.display || passport.parentReferences?.father.display)
   const fields = [
-    ['Дата рождения', identity.birthDate && dateLabel(identity.birthDate), identity.birthDate && (corrections.some(item => item.field === 'birth_date') ? 'Исправлено сотрудником' : 'Из реестра')],
+    ['Дата рождения', identity.birthDate && dateLabel(identity.birthDate)],
     ['Порода', identity.breed],
     ['Пол', identity.sex],
-    ['Мать', passport.parentReferences?.mother.display ?? identity.mother, 'Исходное обозначение; родство автоматически не подтверждается'],
-    ['Отец', passport.parentReferences?.father.display ?? identity.father, 'Исходное обозначение; родство автоматически не подтверждается'],
+    ['Мать', passport.parentReferences?.mother.display ?? identity.mother],
+    ['Отец', passport.parentReferences?.father.display ?? identity.father],
   ]
+  const group = state.currentGroup && !['не указана', 'не указан'].includes(state.currentGroup.trim().toLowerCase()) ? state.currentGroup : NOT_SPECIFIED
+  const edit = () => { setSaved(false); setEditing(true) }
 
   return <div className="passport-stack">
     <section className="panel passport-identity" aria-labelledby="animal-name">
       <div className="identity-top">
         <span className="identity-mark"><Tag size={29} strokeWidth={1.65} aria-hidden="true" /></span>
-        <div className="identity-name"><p>Цифровой паспорт</p><h2 id="animal-name">{identity.name || (identity.inventoryNumber ? 'Животное № ' + identity.inventoryNumber : 'Животное без клички')}</h2>{!identity.name && <p>Кличка · {NOT_SPECIFIED}</p>}</div>
+        <div className="identity-name"><h2 id="animal-name">{identity.name || (identity.inventoryNumber ? 'Животное № ' + identity.inventoryNumber : 'Животное')}</h2>{!identity.name && <p>Кличка · {NOT_SPECIFIED}</p>}</div>
         <Status category={state.statusCategory} />
       </div>
       <dl className="identity-data">
         <div><dt>ИНЖ</dt><dd>{identity.inj || NOT_SPECIFIED}</dd></div>
         <div><dt>Инв. номер</dt><dd>{identity.inventoryNumber || NOT_SPECIFIED}</dd></div>
-        <div><dt>Текущая группа</dt><dd>{state.currentGroup || NOT_SPECIFIED}</dd></div>
+        <div><dt>Группа</dt><dd>{group}</dd></div>
       </dl>
-      {state.exitDetails && <p className="text-sm mb-3">Выбытие {dateLabel(state.exitDetails.date)}{state.exitDetails.exitType && ' · ' + state.exitDetails.exitType}{state.exitDetails.reason && ' · ' + state.exitDetails.reason}</p>}
-      <div className="identity-footer">
-        <p>Состояние на <time dateTime={state.asOfDate}>{dateLabel(state.asOfDate)}</time></p>
-        <div className="identity-actions">
-          {canEdit ? (
-            <button className="btn-secondary" type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}><Pencil size={15} aria-hidden="true" />Исправить сведения</button>
-          ) : (
-            <span className="text-xs text-text-muted self-center" title="Редактирование паспорта доступно зоотехнику">Редактирование доступно зоотехнику</span>
-          )}
-          {canAddEvent && <Link className="btn-primary" to={'/events?animalId=' + encodeURIComponent(passport.id)}><Plus size={17} aria-hidden="true" />Добавить событие</Link>}
-        </div>
-      </div>
+      <p className="identity-meta">Состояние на <time dateTime={state.asOfDate}>{dateLabel(state.asOfDate)}</time>
+        {state.exitDetails && <> · Выбытие {dateLabel(state.exitDetails.date)}</>}
+      </p>
+      {!male && <PassportMilkRestrictions animal={animal} importId={importId} asOf={asOf} showAll={tab.key === 'health'} currentImport={currentImport} onSource={setSourceRowId} />}
+      {identityConflicts.length > 0 && <section className="passport-priority passport-priority--review">
+        <h3 className="passport-priority-title"><TriangleAlert size={17} aria-hidden="true" />
+          {identityConflicts.length === 1 ? (FIELD_LABELS[identityConflicts[0][0]] ?? identityConflicts[0][0]) + ' — требуется уточнение' : 'Идентификация требует уточнения'}
+        </h3>
+        {canEdit && editableConflict ? <button className="btn-secondary" type="button" onClick={edit}>Уточнить</button>
+          : <p className="text-sm">{user?.role === 'zootechnician' ? 'Сверьте исходный реестр.' : 'Требуется уточнение зоотехника.'}</p>}
+        <details className="disclosure"><summary>Подробнее</summary>
+          <ul>{identityConflicts.map(([field, values]) => <li key={field}>{FIELD_LABELS[field] ?? field}: {values.map(String).join(' / ')}</li>)}</ul>
+          {passport.registrySources?.map(source => <button type="button" key={source.id} className="text-action mr-3" onClick={() => setSourceRowId(String(source.id))}>{source.sheet} · строка {source.row}</button>)}
+        </details>
+      </section>}
+      {maleEventConflict && <div className="passport-priority passport-priority--review">
+        <strong>События требуют сверки с полом животного</strong>
+        <Link className="text-action" to={checkUrl + '&sex_review=true'}>Открыть записи в проверке данных</Link>
+      </div>}
+      {(canEdit || canAddEvent || user?.role === 'zootechnician') && <div className="identity-actions">
+        {canEdit && !(identityConflicts.length > 0 && editableConflict) && <button className="btn-secondary" type="button" aria-expanded={editing} onClick={() => editing ? setEditing(false) : edit()}><Pencil size={15} aria-hidden="true" />Исправить сведения</button>}
+        {user?.role === 'zootechnician' && !canEdit && importCheckComplete && <Link className="text-action" to={'/animals?animalId=' + encodeURIComponent(animal.id)}>Открыть текущий паспорт</Link>}
+        {canAddEvent && <Link className="btn-primary" to={'/events?animalId=' + encodeURIComponent(animal.id)}><Plus size={17} aria-hidden="true" />{eventActionLabel(user?.role)}</Link>}
+      </div>}
+      {importCheckError && <RequestFeedback message="Не удалось проверить активный реестр." error={importCheckError}
+        onRetry={() => { void (importsQuery.error ? importsQuery.refetch() : herdQuery.refetch()) }} />}
+      {saved && <p className="manual-event-notice" role="status">Сведения паспорта сохранены.</p>}
     </section>
-    {editing && <PassportEditor passport={passport} onClose={() => setEditing(false)} />}
-    {state.historicalNote && <DataNotice guidance={{title:'Ограничение исторического среза',meaning:state.historicalNote,next:'Проверьте датированные события на выбранную дату. Для просмотра более поздних и недатированных записей переключите период событий на «Вся история».',owner:'Зоотехник',level:'info'}} />}
+    {editing && <PassportEditor passport={passport} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); setSaved(true) }} />}
     <PassportTabs tab={tab} onTab={onTab} male={male} />
-    {male && ['milk','reproduction'].includes(tab.key) && <DataNotice guidance={{title:'Раздел не применим к самцу',meaning:'Если ниже есть записи доек, осеменений или отёлов, они требуют проверки пола или привязки. Исходная история не удалена.',next:'Сверьте пол и исходную запись. Зоотехник уточняет ошибочный пол в паспорте или разбирает привязку в «Качестве данных».',owner:'Зоотехник',level:'info'}}>
-      {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить пол в паспорте</button>}<Link className="text-action" to="/issues">Открыть качество данных</Link>
-    </DataNotice>}
-    {sexCategory(identity.sex) === 'unknown' && <DataNotice guidance={{title:'Пол животного не подтверждён',meaning:'Нельзя уверенно определить применимость производственных событий только по этой карточке.',next:'Сверьте животное и исходную строку. Подтверждённый пол укажите через «Исправить сведения»; при отсутствии основания оставьте поле неизвестным.',owner:'Зоотехник',level:'review'}}>
-      {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
-    </DataNotice>}
-    {user?.role === 'zootechnician' && !canEdit && <p className="passport-notice">Это исторический срез. <Link className="text-action" to={'/animals?animalId='+encodeURIComponent(passport.id)}>Открыть текущие сведения для исправления</Link></p>}
     <div id="passport-section" className="passport-tab-panel" role="tabpanel" aria-labelledby={'passport-tab-' + tab.key} tabIndex={0}>
-    {tab.key === 'overview' ? <section className="panel passport-profile">
-      <div className="panel-heading"><h2><ClipboardList size={19} aria-hidden="true" /> Сведения и происхождение</h2></div>
-      <dl className="profile-fields">{fields.map(([label, value, source]) => <div key={label}>
-        <dt>{label}</dt><dd className={clsx(!value && 'text-text-muted')}>{value || NOT_SPECIFIED}</dd>
-        {source && <dd className="profile-source">{source}</dd>}
-      </div>)}</dl>
-      {(['mother','father'] as const).map(field => {
-        const ref = passport.parentReferences?.[field]
-        return ref?.display && <p className="passport-detail" key={field}>{field === 'mother' ? 'Мать' : 'Отец'}: {ref.candidateCount ? `Кандидатов по точной ссылке: ${ref.candidateCount}. Совпадение не подтверждает родство.` : 'Точное соответствие в справочнике не найдено.'}
-          {ref.candidates.map(candidate => candidate.kind === 'animal' ? <Link className="text-action ml-2" key={candidate.id} to={'/animals?animalId='+encodeURIComponent(candidate.id)}>Проверить кандидата: {candidate.label}</Link> : <span className="ml-2" key={candidate.id}>Кандидат в справочнике быков: {candidate.label}</span>)}
-        </p>
-      })}
-      {!!passport.registrySources?.length && <details className="passport-detail"><summary>Исходные строки реестра · {passport.registrySources.length}</summary>{passport.registrySources.map(source => <button key={source.id} className="text-action mr-3" onClick={() => setSourceRowId(String(source.id))}>{source.sheet}, строка {source.row}</button>)}</details>}
-      {missing.length > 0 && <DataNotice guidance={missingGuidance(missing, state.currentGroup)}>
-        {canEdit && missingGuidance(missing, state.currentGroup).level !== 'info' && missing.some(code => code !== 'INJ') && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
-        {canEdit && missing.includes('INJ') && <Link className="text-action" to="/imports">Открыть импорт</Link>}
-        {missing.includes('GROUP') && state.currentGroup && <button className="text-action" onClick={() => onTab('movements')}>Посмотреть перемещения</button>}
-      </DataNotice>}
-      {conflicts.length > 0 && <DataNotice guidance={{...problemGuidance('CONTRADICTING_REGISTRY_DATA'), title:'В источниках есть противоречия', meaning:conflicts.map(([field, values]) => `${FIELD_LABELS[field] ?? field}: ${values.map(String).join(' / ')}`).join('; ') + '. Спорные значения требуют сверки.'}}>
-        {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить сведения паспорта</button>}
-        {passport.registrySources?.map(source => <button key={source.id} className="text-action" onClick={() => setSourceRowId(String(source.id))}>Источник: {source.sheet}, строка {source.row}</button>)}
-        <Link className="text-action" to="/issues">Открыть качество данных</Link>
-      </DataNotice>}
-      {state.contradictions?.map((message,index) => <DataNotice key={index} guidance={{...problemGuidance('STATE_CONTRADICTION'),title:message,meaning:'Сведения о состоянии требуют проверки на выбранную дату.',next:'Сравните выбранную дату, исходный реестр и журнал событий. Подтверждённые сведения уточняет зоотехник; история остаётся доступной.'}}>
-        <button className="text-action" onClick={() => onTab('all')}>Открыть историю</button>
-      </DataNotice>)}
-      {invalidNumbers.length > 0 && <details className="passport-detail"><summary>Числовые показатели для проверки ({invalidNumbers.length})</summary><DataNotice guidance={problemGuidance('INVALID_NUMBER')} />{invalidNumbers.map(problem => <div className="mt-2" key={problem.id}><p>{problem.message}</p>{problem.source?.sourceRowId && <button className="text-action" onClick={() => setSourceRowId(String(problem.source?.sourceRowId))}>Открыть исходную строку</button>}</div>)}</details>}
-      {corrections.length > 0 && <details className="passport-detail"><summary>Исправления сотрудников ({corrections.length})</summary>{corrections.map(item => <p className="mt-2" key={item.field}>{FIELD_LABELS[item.field] ?? item.field}: {item.value || 'не указано'} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}</details>}
-    </section> : <>
-      {tab.key === 'health' && !male && <PassportMilkRestrictions animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
-        importId={importId} asOf={asOf} onSource={setSourceRowId} />}
-      {tab.key === 'milk' && !male ? <LactationsPanel animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }} importId={importId} asOf={asOf} onSource={setSourceRowId}/>
-        : <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
-          importId={importId} asOf={asOf} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />}
-    </>}
+      {tab.key === 'overview' ? <section className="panel passport-profile">
+        <div className="panel-heading"><h2><ClipboardList size={19} aria-hidden="true" /> Происхождение и сведения</h2></div>
+        <dl className="profile-fields">{fields.map(([label, value]) => <div key={label}>
+          <dt>{label}</dt><dd className={clsx(!value && 'text-text-muted')}>{value || NOT_SPECIFIED}</dd>
+        </div>)}</dl>
+        {hasDetails && <details className="passport-detail disclosure"><summary>Источники и пояснения</summary>
+          {identity.birthDate && <p>Дата рождения · {corrections.some(item => item.field === 'birth_date') ? 'исправлена сотрудником' : 'из реестра'}</p>}
+          {state.historicalNote && <p>{state.historicalNote}</p>}
+          {([...state.contradictions, ...otherConflicts.map(([field, values]) => (FIELD_LABELS[field] ?? field) + ': ' + values.map(String).join(' / '))]).map((message, index) => <p key={index}>{message}</p>)}
+          {(['mother', 'father'] as const).map(field => {
+            const ref = passport.parentReferences?.[field]
+            return ref?.display && <p key={field}>{FIELD_LABELS[field]} · {ref.candidateCount ? 'Кандидатов: ' + ref.candidateCount + '. Родство требует подтверждения.' : 'Соответствие в справочнике не найдено.'}
+              {ref.candidates.map(candidate => candidate.kind === 'animal' ? <Link className="text-action ml-2" key={candidate.id} to={'/animals?animalId='+encodeURIComponent(candidate.id)}>{candidate.label}</Link> : <span className="ml-2" key={candidate.id}>{candidate.label}</span>)}
+            </p>
+          })}
+          {passport.registrySources?.map(source => <button type="button" key={source.id} className="text-action mr-3" onClick={() => setSourceRowId(String(source.id))}>{source.sheet} · строка {source.row}</button>)}
+          {passport.problems.some(problem => problem.code === 'INVALID_NUMBER') && <Link className="text-action" to={checkUrl + '&code=INVALID_NUMBER'}>Числовые показатели на проверке</Link>}
+        </details>}
+        {corrections.length > 0 && <details className="passport-detail disclosure"><summary>История исправлений · {corrections.length}</summary>
+          {corrections.map(item => <p key={item.field}>{FIELD_LABELS[item.field] ?? 'Поле паспорта'} · {item.value || NOT_SPECIFIED} · {item.updated_by} · {dateLabel(item.updated_at)}. Основание: {item.note}</p>)}
+        </details>}
+      </section> : tab.key === 'milk' ? <LactationsPanel animal={animal} importId={importId} asOf={asOf} onSource={setSourceRowId} />
+        : <PassportEventSection animal={animal} importId={importId} asOf={asOf} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />}
     </div>
     {sourceRowId && <SourceRowPanel sourceRowId={sourceRowId} onClose={() => setSourceRowId(null)} />}
   </div>
@@ -247,7 +238,7 @@ export default function AnimalsPage() {
   }
 
   return <div>
-    <div className="page-heading registry-heading"><div><h1>Паспорта животных</h1><p>Поиск по кличке, ИНЖ или инвентарному номеру</p></div></div>
+    <div className="page-heading registry-heading"><h1>Паспорта животных</h1></div>
     <div className={clsx('registry-grid', selectedId && 'passport-is-open')}>
       <section className="panel registry-list" aria-label="Реестр животных">
         <div className="registry-toolbar">
@@ -263,7 +254,7 @@ export default function AnimalsPage() {
           }}>Сбросить отбор</button></div>}
         </div>
         {query.isLoading && <p className="section-note" role="status">Загрузка реестра…</p>}
-        {query.error && <div className="section-note"><p className="text-err-text" role="alert">Не удалось загрузить список</p><button className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
+        {query.error && <div className="section-note"><RequestFeedback message="Не удалось загрузить реестр." error={query.error} onRetry={() => void query.refetch()} /></div>}
         {data && <div className="registry-count"><span>Найдено {data.total.toLocaleString('ru-RU')}</span>{search && <button className="text-action" onClick={() => changeList('search', '')}>Очистить поиск</button>}</div>}
         {data?.items.length === 0 && <p className="section-note">{data.importId ? 'Совпадений нет. Проверьте номер, ИНЖ или кличку.' : 'Реестр ещё не загружен.'}</p>}
         <ul className="registry-rows">
@@ -278,8 +269,7 @@ export default function AnimalsPage() {
               setParams(next)
             }}>
               <span className="registry-mark"><Tag size={16} aria-hidden="true" /></span>
-              <span className="registry-person"><strong>{animal.name || (animal.inventoryNumber ? '№ ' + animal.inventoryNumber : 'Без клички')}</strong><span>{animal.name && animal.inventoryNumber && '№ ' + animal.inventoryNumber + ' · '}{animal.inj || 'ИНЖ не указан'}</span>
-                {!!animal.missing.length && <small title="Откройте паспорт: там указаны последствия, ответственный и способ уточнения">Нет в реестре: {missingSummary(animal.missing)}</small>}</span>
+              <span className="registry-person"><strong>{animal.name || (animal.inventoryNumber ? '№ ' + animal.inventoryNumber : 'Без клички')}</strong><span>{animal.name && animal.inventoryNumber && '№ ' + animal.inventoryNumber + ' · '}{animal.inj || 'ИНЖ не указан'}</span></span>
               <Status category={animal.statusCategory} />
             </button>
           </li>)}
@@ -297,7 +287,7 @@ export default function AnimalsPage() {
         }}>К списку паспортов</button>
         <PassportPanel key={[selectedId, filters.as_of, filters.import_id].join('/')} animalId={selectedId} asOf={filters.as_of ?? data?.asOfDate}
           importId={filters.import_id ?? data?.importId ?? undefined} tab={tab} eventOffset={eventOffset} onTab={changeTab} onEventOffset={changeEventOffset} />
-      </> : <div className="panel empty-state passport-empty"><span className="metric-icon green"><BookOpen size={21} aria-hidden="true" /></span><h2>Выберите животное</h2><p>В паспорте будут видны ИНЖ, происхождение, текущая группа и события.</p></div>}</section>
+      </> : <div className="panel empty-state passport-empty"><span className="metric-icon green"><BookOpen size={21} aria-hidden="true" /></span><h2>Выберите животное</h2></div>}</section>
     </div>
   </div>
 }

@@ -8,6 +8,12 @@ export function eventTypesForRole(role?: string): readonly string[] {
   return eventTypes[role ?? ''] ?? []
 }
 
+export function eventActionLabel(role?: string): string {
+  if (role === 'operator') return 'Записать дойку'
+  if (role === 'veterinarian') return 'Внести ветзапись'
+  return 'Добавить событие'
+}
+
 export function sexCategory(sex?: string | null) {
   const value = (sex ?? '').trim().toLowerCase()
   if (['бычок','бык','самец','male','m'].includes(value)) return 'male'

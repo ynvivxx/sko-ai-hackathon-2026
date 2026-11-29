@@ -1,11 +1,12 @@
 import DateInput from '../components/DateInput'
 import { useQuery } from '@tanstack/react-query'
-import { BookOpen, CalendarDays, CircleCheck, ClipboardList, FileWarning, Layers3, Search, ShieldAlert, Truck } from 'lucide-react'
+import { BookOpen, CalendarDays, CircleCheck, FileWarning, Layers3, Search, ShieldAlert, Truck } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { getHerdSummary } from '../lib/api'
 import { dateLabel } from '../lib/presentation'
 import RegistryEmptyState from '../components/RegistryEmptyState'
+import RequestFeedback from '../components/RequestFeedback'
 
 const numbers = new Intl.NumberFormat('ru-KZ')
 const importedAt = new Intl.DateTimeFormat('ru-KZ', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Almaty' })
@@ -39,28 +40,26 @@ export default function HerdPage() {
 
   return <div className="dashboard">
     <div className="page-heading">
-      <div><h1>Обзор стада</h1><p>{summary?.dataAsOf ? 'Реестр загружен ' + importedAt.format(new Date(summary.dataAsOf)) : 'Состояние стада и история животных'}</p></div>
+      <h1>Обзор стада</h1>
       <label className="date-control"><CalendarDays size={18} aria-hidden="true" /><span>Дата среза</span><DateInput aria-label="Дата среза" className="" value={asOf ?? summary?.asOfDate ?? ''} onValueChange={date => setParams(date ? { as_of: date } : {})} /></label>
     </div>
 
     <section className="herd-hero" aria-labelledby="passport-search-heading">
       <div className="hero-content">
-        <span className="hero-label"><ClipboardList size={16} aria-hidden="true" /> Реестр животных</span>
-        <h2 id="passport-search-heading">Цифровой паспорт<br />каждой коровы</h2>
-        <p>Происхождение, состояние и вся история животного.</p>
+        <h2 id="passport-search-heading">Найти животное</h2>
         <form className="hero-search" role="search" onSubmit={event => {
           event.preventDefault()
           navigate(animalUrl(search.trim() ? { search: search.trim() } : {}))
         }}>
           <Search size={20} aria-hidden="true" />
           <input aria-label="Кличка, ИНЖ или инвентарный номер" placeholder="Кличка, ИНЖ или инв. номер" value={search} onChange={event => setSearch(event.target.value)} />
-          <button type="submit">Найти паспорт</button>
+          <button type="submit">Найти</button>
         </form>
       </div>
     </section>
 
     {query.isLoading && <p className="panel section-note" role="status">Загружаем сводку стада…</p>}
-    {query.error && <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось загрузить сводку. {query.error.message}</p><button className="btn-secondary mt-3" onClick={() => void query.refetch()}>Повторить</button></div>}
+    {query.error && <div className="panel section-note"><RequestFeedback message="Не удалось загрузить сводку." error={query.error} onRetry={() => void query.refetch()} /></div>}
     {summary && !summary.importId && <RegistryEmptyState />}
     {summary?.importId && counts && <>
       <div className="metrics-grid" aria-label="Основные показатели стада">
@@ -81,9 +80,8 @@ export default function HerdPage() {
           {groups.length > 5 && <button className="text-action" type="button" aria-expanded={allGroups} onClick={() => setAllGroups(!allGroups)}>{allGroups ? 'Свернуть список' : 'Все группы (' + groups.length + ')'}</button>}
         </section>
         <section className="panel overview-panel quality-panel">
-          <div className="overview-title"><span className="metric-icon amber"><ShieldAlert size={19} aria-hidden="true" /></span><div><h2>Качество данных</h2><p>Карточки и записи, которые стоит проверить</p></div></div>
+          <div className="overview-title"><span className="metric-icon amber"><ShieldAlert size={19} aria-hidden="true" /></span><h2>Проверка данных</h2></div>
           <ul className="quality-list">
-            <li><Link to={animalUrl({ incomplete: 'true' })}><span>Не хватает сведений в паспорте</span><strong>{numbers.format(counts.incomplete)}</strong></Link></li>
             <li><Link to={animalUrl({ without_history: 'true' })}><span>Без подтверждённой истории</span><strong>{numbers.format(counts.withoutHistory)}</strong></Link></li>
             <li><Link to={animalUrl({ needs_review: 'true' })}><span>Карточки с замечаниями</span><strong>{numbers.format(counts.needsReview)}</strong></Link></li>
             {counts.unknown > 0 && <li><Link to={animalUrl({ status: 'unknown' })}><span>Статус не определён</span><strong>{numbers.format(counts.unknown)}</strong></Link></li>}
@@ -91,7 +89,10 @@ export default function HerdPage() {
           <div className="quality-footer"><div><strong>{numbers.format(summary.unassignedEvents)}</strong><span> событий без привязки к животному</span></div><Link className="text-action" to="/issues">Открыть проверку</Link></div>
         </section>
       </div>
-      <p className="dashboard-note">Состояние на {dateLabel(summary.asOfDate)} · UTC+5. До даты получения реестра статус и группа определяются по датированным событиям; при отсутствии основания показано «Нет данных на эту дату». Категории качества могут пересекаться.</p>
+      <details className="dashboard-note disclosure"><summary>О дате среза</summary>
+        {summary.dataAsOf && <p>Реестр загружен {importedAt.format(new Date(summary.dataAsOf))}.</p>}
+        <p>Состояние на {dateLabel(summary.asOfDate)} (UTC+5). Для дат до получения реестра используются датированные события. Категории проверки могут пересекаться.</p>
+      </details>
     </>}
   </div>
 }

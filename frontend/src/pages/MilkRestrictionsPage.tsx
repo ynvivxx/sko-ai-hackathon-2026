@@ -1,9 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
-import { Search } from 'lucide-react'
+import { Search, TriangleAlert } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import MilkStatusBadge from '../components/MilkStatusBadge'
-import DataNotice from '../components/DataNotice'
-import { unassignedTreatmentGuidance } from '../lib/dataGuidance'
+import RequestFeedback from '../components/RequestFeedback'
+import { useAuth } from '../contexts/AuthContext'
 import { getMilkRestrictions } from '../lib/api'
 import { formatMilkTime, loadMilkPage, MILK_END_UNKNOWN, MILK_LABELS, MILK_STATUSES } from '../lib/milkRestrictions'
 import { NOT_SPECIFIED } from '../lib/presentation'
@@ -12,6 +12,7 @@ const PAGE_SIZE = 30
 const count = new Intl.NumberFormat('ru-RU')
 
 export default function MilkRestrictionsPage() {
+  const { user } = useAuth()
   const [params, setParams] = useSearchParams()
   const requestedStatus = params.get('status')
   const status = MILK_STATUSES.find(value => value === requestedStatus)
@@ -42,7 +43,7 @@ export default function MilkRestrictionsPage() {
 
   return <div className="dashboard">
     <div className="page-heading">
-      <div><h1>Ограничения по молоку</h1><p>Подтверждённые ограничения и лечения, которые ждут уточнения. Самцы исключены; список не подтверждает текущую лактацию.</p></div>
+      <h1>Ограничения по молоку</h1>
       {page && <p>По состоянию на {formatMilkTime(page.at)}</p>}
     </div>
     <section className="panel milk-filters" aria-label="Фильтры ограничений">
@@ -61,14 +62,19 @@ export default function MilkRestrictionsPage() {
       </select></label>
       <label className="milk-exited-filter"><input type="checkbox" checked={filters.include_exited} onChange={event => update('include_exited', event.target.checked ? 'true' : undefined)} /> Включить выбывших</label>
     </section>
-    {!!page?.unassignedTreatments && <DataNotice guidance={{...unassignedTreatmentGuidance,title:`Лечения без подтверждённой привязки · ${count.format(page.unassignedTreatments)}`}}>
-      <Link className="text-action" to={'/issues?' + new URLSearchParams({unassigned_treatments:'true',...(page?.importId ? {import_id:page.importId}:{}),...(page?.at ? {as_of:page.at.slice(0,10)}:{})})}>Разобрать непривязанные лечения</Link>
-    </DataNotice>}
+    {!!page?.unassignedTreatments && <div className="milk-warning" role="note"><TriangleAlert size={18} aria-hidden="true" /><div>
+      <strong>Лечения без подтверждённой привязки · {count.format(page.unassignedTreatments)}</strong>
+      <details className="disclosure"><summary>Подробнее</summary>
+        <p>Эти записи относятся к импорту. Без подтверждения их нельзя отнести к конкретному животному.</p>
+        <Link className="text-action" to={'/issues?' + new URLSearchParams({unassigned_treatments: 'true', ...(page.importId ? {import_id: page.importId} : {}), as_of: page.at.slice(0,10)})}>
+          {user?.role === 'zootechnician' ? 'Проверить привязки' : 'Посмотреть записи'}
+        </Link>
+      </details>
+    </div></div>}
     {query.isPending && <p className="panel section-note" role="status">Загрузка ограничений…</p>}
-    {query.error && <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось загрузить ограничения. {query.error.message}</p>
-      <button type="button" className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
+    {query.error && <div className="panel section-note"><RequestFeedback message="Не удалось загрузить ограничения." error={query.error} onRetry={() => void query.refetch()} /></div>}
     {page && <section className="panel" aria-label="Список ограничений">
-      <div className="panel-heading"><h2>Животные</h2><p className="text-sm text-text-secondary">Найдено {count.format(page.total)}</p></div>
+      <div className="panel-heading"><p className="text-sm text-text-secondary">Животных: {count.format(page.total)}</p></div>
       {page.items.length === 0 && <p className="section-note">{offset ? 'На этой странице записей нет.' : 'По выбранным условиям животных нет.'}</p>}
       {page.items.length > 0 && <div className="passport-table-scroll" tabIndex={0} role="region" aria-label="Таблица ограничений по молоку">
         <table className="tbl milk-list-table">
@@ -81,7 +87,7 @@ export default function MilkRestrictionsPage() {
               <td className="mono">{animal.inj || NOT_SPECIFIED}</td>
               <td><Link to={'/animals?' + link} className="text-action" aria-label={'Открыть паспорт ' + (animal.name || animal.inventoryNumber || animal.inj || 'животного')}>{animal.name || NOT_SPECIFIED}</Link></td>
               <td><MilkStatusBadge status={animal.status} /></td>
-              <td>{animal.until ? formatMilkTime(animal.until) : MILK_END_UNKNOWN}</td>
+              <td>{animal.until ? formatMilkTime(animal.until) : animal.status === 'no_recorded_restriction' ? NOT_SPECIFIED : MILK_END_UNKNOWN}</td>
             </tr>
           })}</tbody>
         </table>

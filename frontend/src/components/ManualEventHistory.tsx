@@ -3,6 +3,7 @@ import { getAnimal, getEventHistory, type EventRevision } from '../lib/api'
 import { editableEventFields } from '../lib/eventFields'
 import { formatMilkTime, MILK_FACT_LABELS } from '../lib/milkRestrictions'
 import { animalChoiceLabel, dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
+import RequestFeedback from './RequestFeedback'
 
 const revisionTime = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Qyzylorda' })
 
@@ -18,7 +19,7 @@ function revisionChanges(revision: EventRevision, animalName: (id?: string) => s
     if ((previous ?? '') === (next ?? '')) continue
     const format = (value: unknown) => {
       if (typeof value !== 'string' && typeof value !== 'number' || value === '') return NOT_SPECIFIED
-      return field.type === 'date' ? dateLabel(String(value)) : String(value)
+      return field.type === 'date' ? dateLabel(String(value)) : typeof value === 'number' ? String(value).replace('.', ',') : value
     }
     result.push([field.label, format(previous), format(next)])
   }
@@ -57,8 +58,7 @@ export default function ManualEventHistory({ id, animal }: { id: string | number
   }
 
   if (query.isLoading) return <p role="status">Загрузка истории изменений…</p>
-  if (query.error) return <div className="space-y-2"><p role="alert" className="text-err-text">Не удалось загрузить историю. {query.error.message}</p>
-    <button type="button" className="btn-secondary" onClick={() => void query.refetch()}>Повторить</button></div>
+  if (query.error) return <RequestFeedback message="Не удалось загрузить историю." error={query.error} onRetry={() => void query.refetch()} />
   if (!query.data) return null
 
   return <div className="space-y-3">

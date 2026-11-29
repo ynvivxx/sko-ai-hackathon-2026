@@ -3,9 +3,10 @@ import { useQuery } from '@tanstack/react-query'
 import { getAnimals } from '../lib/api'
 import { animalChoiceLabel, type AnimalChoice } from '../lib/presentation'
 
-export default function AnimalSelector({ selected, onSelect }: {
+export default function AnimalSelector({ selected, onSelect, changeLabel = 'Изменить животное' }: {
   selected: AnimalChoice | null
   onSelect: (animal: AnimalChoice | null) => void
+  changeLabel?: string
 }) {
   const [input, setInput] = useState('')
   const [search, setSearch] = useState('')
@@ -17,7 +18,7 @@ export default function AnimalSelector({ selected, onSelect }: {
 
   if (selected) return <div className="flex flex-wrap items-center gap-2">
     <div className="min-w-0 flex-1 rounded border border-border bg-primary-bg px-3 py-2 text-sm break-words">{animalChoiceLabel(selected)}</div>
-    <button type="button" className="btn-secondary" onClick={() => onSelect(null)}>Изменить животное</button>
+    <button type="button" className="btn-secondary" onClick={() => onSelect(null)}>{changeLabel}</button>
   </div>
 
   const submit = () => setSearch(input.trim())

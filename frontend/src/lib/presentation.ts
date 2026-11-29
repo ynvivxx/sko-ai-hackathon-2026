@@ -8,7 +8,7 @@ export const EVENT_LABELS: Record<string, string> = {
 export const FIELD_LABELS: Record<string, string> = {
   INVENTORY_NUMBER: 'инвентарный номер', INJ: 'ИНЖ', MOTHER: 'мать', FATHER: 'отец', GROUP: 'группа',
   name: 'Кличка', breed: 'Порода', birth_date: 'Дата рождения', mother: 'Мать', father: 'Отец',
-  current_group: 'Группа', status: 'Статус', inventory_number: 'Инвентарный номер',
+  current_group: 'Группа', status: 'Статус', inventory_number: 'Инвентарный номер', sex: 'Пол', inj: 'ИНЖ', origin: 'Происхождение',
 }
 
 export const NOT_SPECIFIED = 'Не указано'
@@ -103,10 +103,11 @@ function fieldValue(event: EventItem, keys: readonly string[]) {
   return { value }
 }
 
-export const MILK_COLUMNS = milkFields.map(([label, , unit], index) => ({
-  label: index === milkFields.length - 1 ? 'DIM' : label,
-  unit,
-}))
+export const MILK_COLUMNS = milkFields.map(([label, , unit]) => ({ label, unit }))
+
+export function eventFieldLabel(type: string, field: string) {
+  return (eventFields[type] ?? []).find(([, keys]) => keys.includes(field))?.[0] ?? 'Числовой показатель'
+}
 
 export function milkValues(event: EventItem) {
   return milkFields.map(([, keys]) => {
@@ -122,8 +123,8 @@ export function milkValues(event: EventItem) {
 export function eventFacts(event: EventItem, includeMissing = false): Array<[string, string]> {
   return (eventFields[event.type] ?? []).flatMap(([label, keys, unit]) => {
     const { issue, value } = fieldValue(event, keys)
-    if (issue) return [[label, 'Требует проверки: «' + String(issue.rawValue).slice(0, 120) + '»']]
+    if (issue) return [[label, 'Требует проверки']]
     if (value === undefined) return includeMissing ? [[label, NOT_SPECIFIED]] : []
-    return [[label, String(value) + (unit ? ' ' + unit : '')]]
+    return [[label, (typeof value === 'number' ? String(value).replace('.', ',') : String(value)) + (unit ? ' ' + unit : '')]]
   })
 }

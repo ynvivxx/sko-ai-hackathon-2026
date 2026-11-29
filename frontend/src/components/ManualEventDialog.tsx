@@ -8,6 +8,7 @@ import { animalChoiceLabel, dateLabel, EVENT_LABELS, eventFacts, NOT_SPECIFIED, 
 import { canChangeEvent } from '../lib/roles'
 import { changedMilkFacts, readMilkFacts, mergeMilkFacts, MILK_FACT_LABELS } from '../lib/milkRestrictions'
 import MilkWithdrawalFields from './MilkWithdrawalFields'
+import RequestFeedback from './RequestFeedback'
 import AnimalSelector from './AnimalSelector'
 import ManualEventHistory from './ManualEventHistory'
 import { applyEventValue, mergeEventEdit } from '../lib/mergeEdits'
@@ -140,9 +141,9 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
 
   return <form className="manual-event-form" onSubmit={submit}>
     {event.recordStatus === 'cancelled' && <p className="event-form-warning" role="status">Запись уже отменена. Её можно посмотреть в истории изменений.</p>}
-    {refreshed && <p className="event-form-warning" role="status">Неизменённые поля обновлены с сервера, ваши изменения и основание сохранены. Расхождения одного поля требуют выбора. Проверьте и сохраните.</p>}
+    {refreshed && <p className="event-form-warning" role="status">Запись обновлена. Ваш ввод сохранён в форме.</p>}
     {eventCollisions.map(item=><div className="event-form-warning" role="group" key={item.key}>
-      <p>Разные изменения: {item.key==='date' ? 'Дата события' : item.key==='animalId' ? 'Животное' : fields.find(field=>field.key===item.key.slice(5))?.label ?? MILK_FACT_LABELS[item.key.slice(5) as keyof MilkFacts] ?? item.key.slice(5)}</p>
+      <p>Расхождение: {item.key==='date' ? 'Дата события' : item.key==='animalId' ? 'Животное' : fields.find(field=>field.key===item.key.slice(5))?.label ?? MILK_FACT_LABELS[item.key.slice(5) as keyof MilkFacts] ?? 'Поле записи'}</p>
       {(['local','remote'] as const).map(origin=><button type="button" className="btn-secondary" key={origin} onClick={()=>{
         setDraftEvent(previous=>applyEventValue(previous,item.key,item[origin]))
         setEventCollisions(previous=>previous.filter(other=>other.key!==item.key));setMilkFormKey(k=>k+1)
@@ -187,8 +188,8 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
         value={note} onChange={input => setNote(input.target.value)} /></label>}
     </fieldset>
     {formError && <p className="event-form-error" role="alert">{formError}</p>}
-    {update.error && <p className="event-form-error" role="alert">{conflict ? 'Запись уже изменил другой сотрудник. Перечитайте запись для сопоставления ваших изменений с актуальными.' : update.error.message}</p>}
-    {reread.error && <p className="event-form-error" role="alert">Не удалось перечитать запись. {reread.error.message}</p>}
+    {update.error && <RequestFeedback message={correcting ? 'Исправление не сохранено.' : 'Отмена не сохранена.'} error={update.error} />}
+    {reread.error && <RequestFeedback message="Не удалось перечитать запись." error={reread.error} />}
     <div className="manual-event-footer">
       {changedElsewhere && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
         if (requestPending.current) return

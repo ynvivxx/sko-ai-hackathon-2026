@@ -8,8 +8,7 @@ import { dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation
 import ManualEventDialog from './ManualEventDialog'
 import MilkReviewDialog from './MilkReviewDialog'
 import MilkStatusBadge from './MilkStatusBadge'
-import DataNotice from './DataNotice'
-import { milkGuidance } from '../lib/dataGuidance'
+import RequestFeedback from './RequestFeedback'
 
 function ManualMilkReview({ eventId, animal, onClose, onSaved }: {
   eventId: number
@@ -18,11 +17,10 @@ function ManualMilkReview({ eventId, animal, onClose, onSaved }: {
   onSaved: (message: string) => void
 }) {
   const query = useQuery({ queryKey: ['event-revisions', String(eventId)], queryFn: () => getEventHistory(eventId), staleTime: 0 })
-  if (query.isPending || (!query.isFetchedAfterMount && query.isFetching)) return <p className="section-note" role="status">Загрузка записи лечения…</p>
-  if (query.error && !query.data) return <div className="section-note space-y-2">
-    <p className="text-err-text" role="alert">Не удалось загрузить лечение. {query.error.message}</p>
-    <button type="button" className="btn-secondary" onClick={() => void query.refetch()}>Повторить</button>
-    <button type="button" className="btn-secondary ml-2" onClick={onClose}>Закрыть</button>
+  if (query.isPending || (!query.isFetchedAfterMount && query.isFetching)) return <p role="status">Загрузка лечения…</p>
+  if (query.error && !query.data) return <div>
+    <RequestFeedback message="Не удалось загрузить лечение." error={query.error} onRetry={() => void query.refetch()} />
+    <button type="button" className="text-action" onClick={onClose}>Закрыть</button>
   </div>
   if (!query.data) return null
   return <ManualEventDialog action={{ kind: 'correct', event: query.data.event }} animal={animal} role="veterinarian"
@@ -40,24 +38,26 @@ function TreatmentRestriction({ treatment, onSource, onReview }: {
       <MilkStatusBadge status={treatment.status} />
     </div>
     <dl className="milk-treatment-facts">
-      <div><dt>Причина состояния</dt><dd>{MILK_REASONS[treatment.reason] ?? NOT_SPECIFIED}</dd></div>
+      <div><dt>Причина</dt><dd>{MILK_REASONS[treatment.reason] ?? NOT_SPECIFIED}</dd></div>
       <div><dt>Препарат</dt><dd>{treatment.drug || NOT_SPECIFIED}</dd></div>
       <div><dt>Срок</dt><dd>{treatment.until ? formatMilkTime(treatment.until) : MILK_END_UNKNOWN}</dd></div>
-      <div><dt>Автор подтверждения</dt><dd>{treatment.basis ? treatment.confirmedBy || NOT_SPECIFIED : NOT_SPECIFIED}</dd></div>
+      <div><dt>Подтвердил</dt><dd>{(treatment.basis && treatment.confirmedBy) || NOT_SPECIFIED}</dd></div>
       <div className="milk-treatment-basis"><dt>Основание</dt><dd>{treatment.basis || NOT_SPECIFIED}</dd></div>
     </dl>
-    <DataNotice guidance={milkGuidance(treatment.status)}>
+    <div className="milk-treatment-actions">
       {onReview && <button type="button" className="btn-secondary" onClick={() => onReview(treatment)}>Уточнить ограничение</button>}
       {treatment.source.sourceRowId != null && <button className="text-action" type="button"
         onClick={() => onSource(String(treatment.source.sourceRowId))}>Исходная запись</button>}
-    </DataNotice>
+    </div>
   </article>
 }
 
-export default function PassportMilkRestrictions({ animal, importId, asOf, onSource }: {
+export default function PassportMilkRestrictions({ animal, importId, asOf, showAll, currentImport, onSource }: {
   animal: AnimalChoice
   importId?: string
   asOf?: string
+  showAll: boolean
+  currentImport: boolean
   onSource: (id: string) => void
 }) {
   const { user } = useAuth()
@@ -70,29 +70,37 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, onSou
   })
   const data = query.data
   const treatments = data?.treatments.toSorted((a, b) => MILK_STATUSES.indexOf(a.status) - MILK_STATUSES.indexOf(b.status)) ?? []
-  const [primary, ...others] = treatments
+  const governing = treatments.filter(treatment => treatment.status === 'restricted' && treatment.until === data?.until)
+  const remaining = treatments.filter(treatment => !governing.includes(treatment))
+  const firstReview = treatments.find(treatment => treatment.status === 'needs_review')
+  const canReview = (treatment: MilkTreatment) => !!treatment.date && (treatment.source.kind === 'manual' || currentImport)
+  const nextReview = treatments.find(treatment => treatment.status === 'needs_review' && canReview(treatment))
   const onReview = user?.role === 'veterinarian' ? (treatment: MilkTreatment) => { setNotice(''); setSelected(treatment) } : undefined
   const onClose = () => setSelected(null)
   const onSaved = () => { setSelected(null); setNotice('Уточнение ограничения сохранено.') }
 
-  return <section className="panel passport-milk" aria-labelledby="passport-milk-title">
-    <div className="panel-heading"><h2 id="passport-milk-title"><Droplets size={19} aria-hidden="true" /> Ограничения по молоку</h2>
-      {data && <MilkStatusBadge status={data.status} />}</div>
-    {query.isPending && <p className="section-note" role="status">Загрузка ограничений…</p>}
-    {query.error && <div className="section-note"><p className="text-err-text" role="alert">Не удалось загрузить ограничения. {query.error.message}</p>
-      <button type="button" className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
-    {data && <div className="passport-milk-body">
-      <div className="milk-summary"><p><strong>{data.until ? 'Срок до ' + formatMilkTime(data.until) : MILK_END_UNKNOWN}</strong></p>
-        <p>По состоянию на {formatMilkTime(data.at)}</p></div>
-      {data.hasUncertainty && data.status === 'restricted' && <DataNotice guidance={{...milkGuidance('needs_review'),title:'Кроме действующего ограничения есть неуточнённые лечения',meaning:'Окончание известного срока не подтверждает завершение остальных ограничений. Проверьте каждую запись отдельно.'}} />}
-      {!primary && <DataNotice guidance={milkGuidance(data.status)} />}
-      {notice && <p className="manual-event-notice" role="status">{notice}</p>}
-      {primary ? <TreatmentRestriction treatment={primary} onSource={onSource} onReview={onReview} />
-        : <p className="text-sm text-text-muted">Записей лечения на эту дату нет.</p>}
-      {others.length > 0 && <details className="milk-other-treatments"><summary>Другие записи лечения · {others.length}</summary>
-        {others.map(treatment => <TreatmentRestriction key={treatment.eventId} treatment={treatment} onSource={onSource} onReview={onReview} />)}
+  if (!data && query.isPending) return <p className="identity-meta" role="status">Проверяем ограничения по молоку…</p>
+  if (!showAll && data?.status === 'no_recorded_restriction' && !query.error && !selected && !notice) return null
+
+  return <section className={'passport-priority passport-milk' + (data?.status === 'restricted' ? ' passport-priority--restricted' : data?.status === 'needs_review' ? ' passport-priority--review' : '')}
+    aria-label="Ограничения по молоку">
+    {query.error && <RequestFeedback message="Не удалось проверить ограничения по молоку." error={query.error} onRetry={() => void query.refetch()} />}
+    {data && <>
+      <h3 className="passport-priority-title"><Droplets size={18} aria-hidden="true" /><MilkStatusBadge status={data.status} /></h3>
+      {data.status === 'restricted' && <>
+        <p><strong>{data.until ? 'Срок до ' + formatMilkTime(data.until) : MILK_END_UNKNOWN}</strong></p>
+        {governing[0] && <p>Основание: {governing[0].basis || NOT_SPECIFIED}{governing.length > 1 && ' · ещё ' + (governing.length - 1)}</p>}
+        {data.hasUncertainty && <p className="text-sm">Есть и неуточнённые лечения.</p>}
+      </>}
+      {data.status === 'needs_review' && <p className="text-sm">{MILK_REASONS[firstReview?.reason ?? ''] ?? MILK_END_UNKNOWN}</p>}
+      {onReview && nextReview && <button type="button" className="btn-secondary" onClick={() => onReview(nextReview)}>Уточнить лечение</button>}
+      {!!treatments.length && <details className="disclosure milk-other-treatments">
+        <summary>Лечения и источники · {treatments.length}</summary>
+        <p className="text-sm text-text-secondary">По состоянию на {formatMilkTime(data.at)}</p>
+        {[...governing, ...remaining].map(treatment => <TreatmentRestriction key={treatment.eventId} treatment={treatment} onSource={onSource} onReview={canReview(treatment) ? onReview : undefined} />)}
       </details>}
-    </div>}
+      {notice && <p className="manual-event-notice" role="status">{notice}</p>}
+    </>}
     {selected && onReview && (selected.source.kind === 'manual'
       ? <ManualMilkReview key={selected.eventId} eventId={selected.eventId} animal={animal} onClose={onClose} onSaved={onSaved} />
       : <MilkReviewDialog key={selected.eventId} treatment={selected} onClose={onClose} onSaved={onSaved} reread={async id => {

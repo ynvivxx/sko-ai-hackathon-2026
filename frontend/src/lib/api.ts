@@ -374,12 +374,11 @@ export interface Problem {
   message: string;
   animalId: string | null;
   importId: string | null;
-  eventId: string | null;
-  sourceSheet: string | null;
-  sourceRow: number | null;
-  sourceRowId: string | null;
+  eventId?: string | null;
   resolvedAt: string | null;
-  source: { sheet: string | null; row: number | null; sourceRowId: string | null };
+  source: { sheet: string | null; row: number | null; sourceRowId: number | string | null };
+  resolvedBy?: string | null;
+  resolutionNote?: string | null;
   details?: Record<string, unknown>;
 }
 
@@ -500,7 +499,7 @@ export function getProblems(params: {
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== '') q.set(k, String(v));
   }
-  return request<{ items: Problem[]; total: number }>(`/api/problems?${q}`).then(r => ({ ...r, items: r.items.map(p => ({ ...p, sourceSheet: p.source?.sheet ?? null, sourceRow: p.source?.row ?? null, sourceRowId: p.source?.sourceRowId ?? null })) }));
+  return request<ProblemListResponse>(`/api/problems?${q}`);
 }
 
 export function resolveProblem(problemId: string, animalId: string, note?: string): Promise<unknown> {
