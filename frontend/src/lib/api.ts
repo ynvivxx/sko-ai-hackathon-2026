@@ -94,6 +94,7 @@ export function logout(): Promise<unknown> {
 
 // ---- Imports ----
 export interface ImportSummary {
+  isActive?: boolean;
   reused?: boolean;
   submittedFileName?: string;
   requiresReprocessing: boolean;
@@ -111,9 +112,32 @@ export function importFile(file: File, reprocess = false): Promise<ImportSummary
   return request<RawImport>(`/api/imports?reprocess=${reprocess}`, { method: 'POST', body: fd }).then(formatImport);
 }
 
-type RawImport = { reused?: boolean; submittedFileName?: string; requiresReprocessing?: boolean; importId: string; fileName: string; importedAt: string; status: string; counts: Record<string, number> & { perSheet?: ImportSummary['perSheet'] } };
+type RawImport = { isActive?:boolean; reused?: boolean; submittedFileName?: string; requiresReprocessing?: boolean; importId: string; fileName: string; importedAt: string; status: string; counts: Record<string, number> & { perSheet?: ImportSummary['perSheet'] } };
 function formatImport(raw: RawImport): ImportSummary {
-  return { reused: raw.reused, submittedFileName: raw.submittedFileName, requiresReprocessing: raw.requiresReprocessing ?? false, id: raw.importId, filename: raw.fileName, importedAt: raw.importedAt, status: raw.status, counts: raw.counts, perSheet: raw.counts.perSheet ?? {} };
+  return { isActive:raw.isActive, reused: raw.reused, submittedFileName: raw.submittedFileName, requiresReprocessing: raw.requiresReprocessing ?? false, id: raw.importId, filename: raw.fileName, importedAt: raw.importedAt, status: raw.status, counts: raw.counts, perSheet: raw.counts.perSheet ?? {} };
+}
+
+export interface ImportPreview {
+  previewId: string; status: 'ready' | 'activated'; fileName: string; baseImportId: string | null;
+  expiresAt: string; activeImportId?: string | null; summary: ImportSummary; result?: ImportSummary;
+  delta: {before:number;after:number;added:number;removed:number};
+}
+type RawPreview = Omit<ImportPreview,'summary'|'result'> & {summary:RawImport;result?:RawImport};
+function formatPreview(raw: RawPreview): ImportPreview {
+  return {...raw,summary:{...formatImport(raw.summary),filename:raw.fileName},result:raw.result ? formatImport(raw.result) : undefined};
+}
+export function previewImportFile(file: File, reprocess = false): Promise<ImportPreview> {
+  const fd = new FormData(); fd.append('file',file);
+  return request<RawPreview>(`/api/import-previews?reprocess=${reprocess}`,{method:'POST',body:fd}).then(formatPreview);
+}
+export function getImportPreview(id: string): Promise<ImportPreview> {
+  return request<RawPreview>('/api/import-previews/'+encodeURIComponent(id)).then(formatPreview);
+}
+export function confirmImportPreview(id: string): Promise<ImportSummary> {
+  return request<RawImport>('/api/import-previews/'+encodeURIComponent(id)+'/activate',{method:'POST'}).then(formatImport);
+}
+export function activateImport(id: string, expectedActiveImportId: string | null): Promise<unknown> {
+  return request('/api/imports/'+encodeURIComponent(id)+'/activate',{method:'POST',body:JSON.stringify({expectedActiveImportId})});
 }
 export function getImports(): Promise<ImportSummary[]> {
   return request<{ items: RawImport[] }>('/api/imports').then(r => r.items.map(formatImport));
@@ -208,6 +232,7 @@ export interface AnimalPassport {
     status: string;
     asOfDate: string;
     contradictions: string[];
+    historicalNote?: string | null;
     lastMovement: { date: string; fromGroup: string | null; toGroup: string } | null;
     exitDetails: { date: string; exitType: string | null; reason: string | null } | null;
   };
@@ -278,7 +303,7 @@ export function getLactations(id: string, params: {import_id?:string;as_of?:stri
 
 export function getAnimalEvents(
   animalId: string,
-  params?: { import_id?: string; event_type?: string; event_types?: readonly string[]; limit?: number; offset?: number; newest_first?: boolean; include_cancelled?: boolean },
+  params?: { import_id?: string; event_type?: string; event_types?: readonly string[]; as_of?: string; limit?: number; offset?: number; newest_first?: boolean; include_cancelled?: boolean },
 ): Promise<EventListResponse> {
   const q = new URLSearchParams();
   if (params) {
@@ -359,6 +384,7 @@ export interface Problem {
 }
 
 export interface ProblemListResponse {
+  relatedTreatmentCount?: number | null;
   items: Problem[];
   total: number;
   groups?: { code: string; sheet: string | null; count: number; referenceCount: number; reason: string | null }[];
@@ -457,6 +483,8 @@ export function reviewMilkTreatment(id: number, body: MilkFacts & { eventVersion
 }
 
 export function getProblems(params: {
+  unassigned_treatments?: boolean;
+  as_of?: string;
   code?: string;
   codes?: string;
   severity?: string;

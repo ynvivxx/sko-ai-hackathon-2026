@@ -24,6 +24,13 @@ test('an unknown group explains applicability to bulls and the responsible role'
   assert.equal(missingSummary(['GROUP','MOTHER']),'группа, мать')
 })
 
+test('historical unknown group does not masquerade as a known group or demand a present-day correction', () => {
+  const guidance=missingGuidance(['GROUP'],'Нет данных на эту дату')
+  assert.equal(guidance.level,'info')
+  assert.match(guidance.next,/не подтверждает группу в прошлом/)
+  assert.doesNotMatch(guidance.meaning,/уже показана/)
+})
+
 test('missing identity does not promise editing an unavailable INJ field', () => {
   const guidance=missingGuidance(['INJ'])
   assert.match(guidance.next,/исходном реестре с повторным импортом/)

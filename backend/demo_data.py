@@ -1,7 +1,6 @@
 """Artificial, reproducible jury data. Never copies the enterprise workbook."""
 import argparse
 from datetime import date, datetime, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,6 +54,7 @@ def prepare(directory):
     import db
     from farm_time import cutoff_date
     from importer import import_workbook
+    from passwords import hash_password, verify_password
     db.DB_PATH=database;db.init_db()
     if manifest_file.exists():
         manifest=json.loads(manifest_file.read_text(encoding='utf-8'))
@@ -73,11 +73,11 @@ def prepare(directory):
             record=credentials.get(role)
             if not record:record={'username':username,'password':secrets.token_urlsafe(12)}
             existing=conn.execute('SELECT password_hash FROM users WHERE username=?',(username,)).fetchone()
-            if existing and existing[0]!=hashlib.sha256(record['password'].encode()).hexdigest():
+            if existing and not verify_password(existing[0],record['password']):
                 raise RuntimeError('Demo credentials do not match the database; restore the matching credentials.json')
             if not existing:
                 conn.execute('INSERT INTO users(id,username,password_hash,role,created_at) VALUES(?,?,?,?,?)',
-                    (uuid.uuid4().hex,username,hashlib.sha256(record['password'].encode()).hexdigest(),role,now))
+                    (uuid.uuid4().hex,username,hash_password(record['password']),role,now))
             credentials[role]=record
     credentials_file.write_text(json.dumps(credentials,ensure_ascii=False,indent=2),encoding='utf-8')
     return manifest,credentials

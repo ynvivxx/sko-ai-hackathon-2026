@@ -7,8 +7,11 @@ export function missingSummary(codes: readonly string[]) {
 }
 
 export function missingGuidance(codes: readonly string[], currentGroup?: string | null): Guidance {
-  const groupKnown = !!currentGroup && !['не указана','не указан','неизвестно','не определена'].includes(currentGroup.trim().toLowerCase())
+  const groupKnown = !!currentGroup && !['не указана','не указан','неизвестно','не определена','нет данных на эту дату'].includes(currentGroup.trim().toLowerCase())
   const onlyGroup = codes.length === 1 && codes[0] === 'GROUP'
+  if (onlyGroup && currentGroup?.trim().toLowerCase() === 'нет данных на эту дату') {
+    return {title:'Группа на выбранную дату неизвестна',meaning:'В реестре группа не заполнена, а доступных датированных событий недостаточно для восстановления группы на этот день.',next:'Сравните исходные перемещения и дату среза. Уточнение сегодняшней группы не подтверждает группу в прошлом; при отсутствии оснований оставьте историческое значение неизвестным.',owner:'Зоотехник',level:'info'}
+  }
   const groupMeaning = groupKnown
     ? `Текущая группа «${currentGroup}» уже показана в паспорте. Пропуск в реестре не означает, что группа неизвестна.`
     : 'Текущая группа неизвестна. Группы используются для всех животных, включая бычков: например, телята или молодняк.'

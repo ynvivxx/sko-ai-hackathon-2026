@@ -19,6 +19,18 @@ DB_PATH: Path = Path(_env_db) if _env_db else Path(__file__).with_name("bovid.db
 # Column additions are handled by _migrate() below.
 # ---------------------------------------------------------------------------
 _SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS active_dataset (
+    singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+    import_id TEXT REFERENCES imports(id),
+    activated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_preview_activations (
+    preview_id TEXT PRIMARY KEY,
+    import_id TEXT NOT NULL REFERENCES imports(id),
+    user_id TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 PRAGMA journal_mode=WAL;
 
 CREATE TABLE IF NOT EXISTS animal_identity_redirects (
@@ -323,6 +335,7 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     """Return a connection with WAL mode, FK enforcement, and Row factory."""
     conn = sqlite3.connect(str(path or DB_PATH), factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
+    conn.create_function('unicode_casefold', 1, lambda value: str(value).casefold() if value is not None else None, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -581,14 +594,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # 7. Seed default users if the users table is empty
     # Set BOVID_SEED_USERS=0 to disable automatic demo user creation in production
     # If BOVID_SEED_USERS=0 and demo users exist, optionally wipe them or leave manual users
-    seed_users = os.environ.get("BOVID_SEED_USERS", "1").strip().lower() not in ("0", "false", "no")
+    seed_users = os.environ.get("BOVID_SEED_USERS", "0").strip().lower() in ('1','true','yes')
     if seed_users:
         if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            import hashlib, uuid as _uuid
+            import uuid as _uuid
+            from passwords import hash_password
             now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
 
             def _hash(pw: str) -> str:
-                return hashlib.sha256(pw.encode()).hexdigest()
+                return hash_password(pw)
 
             defaults = [
                 (_uuid.uuid4().hex, "operator",      _hash("operator123"),      "operator",      now),
@@ -601,9 +615,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 defaults,
             )
     else:
-        # In strict non-seed mode (e.g. production deploy), remove known default demo accounts
-        # if they still have the default demo credentials so they never grant unauthorized access.
-        import hashlib
+        # Revoke unsafe demo sessions without deleting users/audit ownership.
+        # Login also rejects these public credentials until a CLI password change.
+        from passwords import verify_password
         demo_logins = ("operator", "zootechnician", "veterinarian", "manager")
         for u in demo_logins:
             row = conn.execute("SELECT id, password_hash FROM users WHERE username=?", (u,)).fetchone()
@@ -611,8 +625,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 uid, pw_hash = row[0], row[1]
                 default_pw = {"operator": "operator123", "zootechnician": "zootech123",
                               "veterinarian": "vet123", "manager": "manager123"}[u]
-                if pw_hash == hashlib.sha256(default_pw.encode()).hexdigest():
-                    # Revoke active tokens and delete idempotency records for demo user
+                if verify_password(pw_hash,default_pw):
+                    # Preserve users and operation receipts; revoke access only.
                     conn.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))
-                    conn.execute("DELETE FROM idempotency_results WHERE user_id=?", (uid,))
-                    conn.execute("DELETE FROM users WHERE id=?", (uid,))

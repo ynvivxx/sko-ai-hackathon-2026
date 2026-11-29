@@ -426,7 +426,7 @@ class TestAuditFixesRegression(unittest.TestCase):
         self.assertEqual(r_birth_pass.status_code, 200)
         state_birth = r_birth_pass.json()["computedState"]
         self.assertNotEqual(state_birth["status"], "Не родилась")
-        self.assertEqual(state_birth["statusCategory"], "active")
+        self.assertEqual(state_birth["statusCategory"], "unknown")  # Birth alone does not date the registry's current status.
 
         # 3. Verify herd summary count matches list_animals count for cows on 2020-01-01
         # From 2 cows, only 1 was born by cutoff -> herd total=1, group sum=1
@@ -434,7 +434,8 @@ class TestAuditFixesRegression(unittest.TestCase):
         self.assertEqual(r_sum.status_code, 200)
         sum_data = r_sum.json()
         self.assertEqual(sum_data["animals"]["total"], 1)
-        self.assertEqual(sum_data["animals"]["active"], 1)
+        self.assertEqual(sum_data["animals"]["active"], 0)
+        self.assertEqual(sum_data["animals"]["unknown"], 1)
         self.assertEqual(sum(g["count"] for g in sum_data["groups"]), 1)
 
         r_list = self.client.get(f"/api/animals?as_of={cutoff_pre}", headers=zoo_h)

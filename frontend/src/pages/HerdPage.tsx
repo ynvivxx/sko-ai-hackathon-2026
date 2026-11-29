@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
-import { BookOpen, CalendarDays, CircleCheck, ClipboardList, CloudUpload, FileWarning, Layers3, Search, ShieldAlert, Truck } from 'lucide-react'
+import { BookOpen, CalendarDays, CircleCheck, ClipboardList, FileWarning, Layers3, Search, ShieldAlert, Truck } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { useAuth } from '../contexts/AuthContext'
 import { getHerdSummary } from '../lib/api'
 import { dateLabel } from '../lib/presentation'
+import RegistryEmptyState from '../components/RegistryEmptyState'
 
 const numbers = new Intl.NumberFormat('ru-KZ')
 const importedAt = new Intl.DateTimeFormat('ru-KZ', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Almaty' })
@@ -13,7 +13,6 @@ export default function HerdPage() {
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [allGroups, setAllGroups] = useState(false)
-  const { user } = useAuth()
   const navigate = useNavigate()
   const asOf = params.get('as_of') || undefined
   const query = useQuery({ queryKey: ['herd', asOf], queryFn: () => getHerdSummary({ as_of: asOf }) })
@@ -61,12 +60,7 @@ export default function HerdPage() {
 
     {query.isLoading && <p className="panel section-note" role="status">Загружаем сводку стада…</p>}
     {query.error && <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось загрузить сводку. {query.error.message}</p><button className="btn-secondary mt-3" onClick={() => void query.refetch()}>Повторить</button></div>}
-    {summary && !summary.importId && <section className="panel empty-state">
-      <span className="metric-icon green"><CloudUpload size={22} aria-hidden="true" /></span>
-      <h2>Реестр ещё не загружен</h2>
-      <p>{user?.role === 'zootechnician' ? 'Загрузите книгу Excel, чтобы создать паспорта и увидеть сводку.' : 'Сводка появится после того, как зоотехник загрузит книгу Excel.'}</p>
-      <Link className="btn-primary" to="/imports">{user?.role === 'zootechnician' ? 'Загрузить Excel' : 'Открыть импорт'}</Link>
-    </section>}
+    {summary && !summary.importId && <RegistryEmptyState />}
     {summary?.importId && counts && <>
       <div className="metrics-grid" aria-label="Основные показатели стада">
         {cards.map(({ label, count, icon: Icon, tone, filter }) => <Link className="metric-card" to={animalUrl(filter)} key={label}>
@@ -96,7 +90,7 @@ export default function HerdPage() {
           <div className="quality-footer"><div><strong>{numbers.format(summary.unassignedEvents)}</strong><span> событий без привязки к животному</span></div><Link className="text-action" to="/issues">Открыть проверку</Link></div>
         </section>
       </div>
-      <p className="dashboard-note">Состояние на {dateLabel(summary.asOfDate)} · UTC+5. Для прошлых дат статус рассчитан по загруженному реестру и подтверждённым событиям. Категории качества могут пересекаться.</p>
+      <p className="dashboard-note">Состояние на {dateLabel(summary.asOfDate)} · UTC+5. До даты получения реестра статус и группа определяются по датированным событиям; при отсутствии основания показано «Нет данных на эту дату». Категории качества могут пересекаться.</p>
     </>}
   </div>
 }

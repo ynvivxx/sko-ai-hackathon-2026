@@ -14,6 +14,7 @@ import PassportEditor from '../components/PassportEditor'
 import LactationsPanel from '../components/LactationsPanel'
 import DataNotice from '../components/DataNotice'
 import { missingGuidance, missingSummary, problemGuidance } from '../lib/dataGuidance'
+import RegistryEmptyState from '../components/RegistryEmptyState'
 
 const PAGE_SIZE = 30
 const statusLabels: Record<string, string> = { active: 'В стаде', exited: 'Выбыло', unknown: 'Статус не определён' }
@@ -126,6 +127,7 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
       </div>
     </section>
     {editing && <PassportEditor passport={passport} onClose={() => setEditing(false)} />}
+    {state.historicalNote && <DataNotice guidance={{title:'Ограничение исторического среза',meaning:state.historicalNote,next:'Проверьте датированные события на выбранную дату. Для просмотра более поздних и недатированных записей переключите период событий на «Вся история».',owner:'Зоотехник',level:'info'}} />}
     <PassportTabs tab={tab} onTab={onTab} male={male} />
     {male && ['milk','reproduction'].includes(tab.key) && <DataNotice guidance={{title:'Раздел не применим к самцу',meaning:'Если ниже есть записи доек, осеменений или отёлов, они требуют проверки пола или привязки. Исходная история не удалена.',next:'Сверьте пол и исходную запись. Зоотехник уточняет ошибочный пол в паспорте или разбирает привязку в «Качестве данных».',owner:'Зоотехник',level:'info'}}>
       {canEdit && <button className="text-action" onClick={() => setEditing(true)}>Уточнить пол в паспорте</button>}<Link className="text-action" to="/issues">Открыть качество данных</Link>
@@ -168,7 +170,7 @@ function PassportPanel({ animalId, asOf, importId, tab, eventOffset, onTab, onEv
         importId={importId} asOf={asOf} onSource={setSourceRowId} />}
       {tab.key === 'milk' && !male ? <LactationsPanel animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }} importId={importId} asOf={asOf} onSource={setSourceRowId}/>
         : <PassportEventSection animal={{ id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }}
-          importId={importId} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />}
+          importId={importId} asOf={asOf} tab={tab} offset={eventOffset} onOffset={onEventOffset} onSource={setSourceRowId} />}
     </>}
     </div>
     {sourceRowId && <SourceRowPanel sourceRowId={sourceRowId} onClose={() => setSourceRowId(null)} />}
@@ -214,6 +216,7 @@ export default function AnimalsPage() {
   ].filter(Boolean)
   const query = useQuery({ queryKey: ['animals', search, offset, filters], queryFn: () => getAnimals({ ...filters, search, limit: PAGE_SIZE, offset }) })
   const data = query.data
+  if (data && !data.importId) return <RegistryEmptyState />
   const changeList = (key: string, value: string) => {
     const next = new URLSearchParams(params)
     next.delete('offset')

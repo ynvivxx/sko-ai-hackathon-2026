@@ -62,7 +62,7 @@ export default function MilkRestrictionsPage() {
       <label className="milk-exited-filter"><input type="checkbox" checked={filters.include_exited} onChange={event => update('include_exited', event.target.checked ? 'true' : undefined)} /> Включить выбывших</label>
     </section>
     {!!page?.unassignedTreatments && <DataNotice guidance={{...unassignedTreatmentGuidance,title:`Лечения без подтверждённой привязки · ${count.format(page.unassignedTreatments)}`}}>
-      <Link className="text-action" to="/issues">Открыть качество данных</Link>
+      <Link className="text-action" to={'/issues?' + new URLSearchParams({unassigned_treatments:'true',...(page?.importId ? {import_id:page.importId}:{}),...(page?.at ? {as_of:page.at.slice(0,10)}:{})})}>Разобрать непривязанные лечения</Link>
     </DataNotice>}
     {query.isPending && <p className="panel section-note" role="status">Загрузка ограничений…</p>}
     {query.error && <div className="panel section-note"><p role="alert" className="text-err-text">Не удалось загрузить ограничения. {query.error.message}</p>

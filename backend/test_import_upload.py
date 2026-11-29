@@ -3,6 +3,10 @@ import gc
 import io
 import tempfile
 import unittest
+import asyncio
+import threading
+import hashlib
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -10,6 +14,8 @@ from openpyxl import Workbook, load_workbook
 
 import db
 import main
+import importer
+from httpx import ASGITransport, AsyncClient
 from test_passport_ui import fixture
 
 
@@ -89,6 +95,73 @@ class ImportUpload(unittest.TestCase):
         response = self.upload()
         self.assertEqual(response.status_code, 403)
         self.assertTrue(response.json()["detail"]["message"])
+
+    def test_nonempty_registry_without_identifiers_does_not_replace_active_animals(self):
+        first = self.upload().json()
+        before = self.client.get('/api/animals', headers=self.headers).json()
+        workbook = load_workbook(self.path)
+        sheet = workbook['Реестр']
+        sheet.delete_rows(2, sheet.max_row)
+        sheet.append([None, None, 'Только кличка', 'в стаде', 'Группа', None, None])
+        stream = io.BytesIO()
+        workbook.save(stream)
+        workbook.close()
+        response = self.upload(stream.getvalue(), 'no-identifiers.xlsx')
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()['detail']['error'], 'NO_USABLE_REGISTRY')
+        after = self.client.get('/api/animals', headers=self.headers).json()
+        self.assertEqual(after['importId'], first['importId'])
+        self.assertEqual(after['items'], before['items'])
+        with db.connect() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM animals').fetchone()[0], 2)
+            # A success record left by older code must not bypass new validation.
+            conn.execute('INSERT INTO imports(id,file_name,file_hash,status,importer_ver,imported_at) VALUES(?,?,?,?,?,?)',
+                ('old-unusable','old.xlsx',hashlib.sha256(stream.getvalue()).hexdigest(),'completed',importer.IMPORTER_VERSION,'2020-01-01T00:00:00Z'))
+        self.assertEqual(self.upload(stream.getvalue(), 'old-unusable.xlsx').status_code, 400)
+        self.assertEqual(self.client.get('/api/animals',headers=self.headers).json()['importId'], first['importId'])
+        # A useful identity later in the sheet still makes the registry usable.
+        workbook = load_workbook(self.path)
+        workbook['Реестр'].insert_rows(2)
+        workbook['Реестр']['C2'] = 'Примечание без номера'
+        stream = io.BytesIO()
+        workbook.save(stream)
+        workbook.close()
+        self.assertEqual(self.upload(stream.getvalue(), 'identity-later.xlsx').status_code, 200)
+
+    def test_reading_old_data_during_real_open_import_transaction(self):
+        first = self.upload().json()
+        entered, release = threading.Event(), threading.Event()
+        resolve = importer._resolve_or_create_animal
+
+        def paused_resolution(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('Test did not release import transaction')
+            return resolve(*args, **kwargs)
+
+        async def exercise():
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url='http://test') as client:
+                task = asyncio.create_task(client.post('/api/imports?reprocess=true', headers=self.headers,
+                    files={'file': ('new.xlsx', self.content)}))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    for endpoint in ('/api/health', '/api/animals?search=1001', '/api/milk-restrictions', '/api/herd/summary'):
+                        result = await asyncio.wait_for(client.get(endpoint, headers=self.headers), timeout=2)
+                        self.assertEqual(result.status_code, 200, result.text)
+                        self.assertFalse(task.done(), 'Reader must finish while writer is still paused')
+                        if endpoint == '/api/herd/summary':
+                            self.assertEqual(result.json()['importId'], first['importId'])
+                    competing = await client.post('/api/imports', headers=self.headers, files={'file': ('other.xlsx', self.content)})
+                    self.assertEqual(competing.status_code, 409)
+                finally:
+                    release.set()
+                    response = await asyncio.wait_for(task, timeout=10)
+                self.assertEqual(response.status_code, 200, response.text)
+                summary = (await client.get('/api/herd/summary', headers=self.headers)).json()
+                self.assertEqual(summary['importId'], response.json()['importId'])
+
+        with patch.object(importer, '_resolve_or_create_animal', side_effect=paused_resolution):
+            asyncio.run(exercise())
 
 
 if __name__ == "__main__":

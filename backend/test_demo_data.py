@@ -1,5 +1,4 @@
 """The jury fixture stays isolated, repeatable and usable across restarts."""
-import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -8,6 +7,7 @@ from unittest.mock import patch
 
 import db
 from demo_data import prepare
+from passwords import verify_password
 
 
 class JuryDemoTests(unittest.TestCase):
@@ -38,7 +38,8 @@ class JuryDemoTests(unittest.TestCase):
                 self.assertGreaterEqual(len(account['password']), 16)
                 record = conn.execute('SELECT role,password_hash FROM users WHERE username=?', (account['username'],)).fetchone()
                 self.assertEqual(record['role'], role)
-                self.assertEqual(record['password_hash'], hashlib.sha256(account['password'].encode()).hexdigest())
+                self.assertTrue(record['password_hash'].startswith('$argon2id$'))
+                self.assertTrue(verify_password(record['password_hash'],account['password']))
 
     def test_missing_local_credentials_cannot_silently_print_wrong_passwords(self):
         prepare(self.directory)

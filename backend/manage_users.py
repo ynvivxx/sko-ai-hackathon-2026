@@ -14,17 +14,65 @@ Environment:
 """
 
 import argparse
-import hashlib
+import getpass
+import json
+import secrets
 import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import db
+from passwords import hash_password, verify_password
 
 
 def _hash(pw: str) -> str:
-    return hashlib.sha256(pw.encode()).hexdigest()
+    return hash_password(pw)
+
+
+def cmd_setup(args):
+    """Provision local accounts, preserving private passwords and user identities."""
+    target = Path(args.credentials_file).resolve() if args.credentials_file else db.DB_PATH.resolve().with_suffix('.accounts.json')
+    defaults = {'operator': 'operator123', 'zootechnician': 'zootech123',
+                'veterinarian': 'vet123', 'manager': 'manager123'}
+    saved = {}
+    if target.exists():
+        existing = json.loads(target.read_text(encoding='utf-8'))
+        if existing.get('database') != str(db.DB_PATH.resolve()):
+            raise ValueError('Credentials file belongs to another database; select a different --credentials-file')
+        saved = {entry['username']: entry for entry in existing.get('accounts', [])}
+    accounts = []
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        for username, old_password in defaults.items():
+            user = conn.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            if user and not verify_password(user['password_hash'], old_password):
+                entry = saved.get(username)
+                if entry and verify_password(user['password_hash'], entry['password']):
+                    accounts.append(entry)
+                else:
+                    print(f'[KEEP] {username}: existing private password preserved.')
+                continue
+            password = secrets.token_urlsafe(18)
+            if user:
+                conn.execute('UPDATE users SET password_hash=? WHERE id=?', (_hash(password), user['id']))
+                conn.execute('DELETE FROM auth_tokens WHERE user_id=?', (user['id'],))
+            else:
+                conn.execute('INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)',
+                             (uuid.uuid4().hex, username, _hash(password), username, datetime.now(timezone.utc).isoformat()))
+            accounts.append({'username': username, 'role': user['role'] if user else username, 'password': password})
+        # Save before committing so a file failure leaves the previous accounts intact.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(target.name + '.tmp')
+        try:
+            temporary.write_text(json.dumps({'database': str(db.DB_PATH.resolve()), 'accounts': accounts}, ensure_ascii=False, indent=2), encoding='utf-8')
+            temporary.chmod(0o600)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    print(f'[OK] Database: {db.DB_PATH.resolve()}')
+    print(f'[OK] Local login details: {target}')
+    print('Open this private file to sign in. Do not publish it. Existing data was preserved.')
 
 
 def cmd_list(args):
@@ -110,26 +158,33 @@ def cmd_delete(args):
 
 def main():
     parser = argparse.ArgumentParser(description="BoviD user management")
+    parser.add_argument('--db', help='Explicit database path; must match the running server')
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List all users")
+    p_setup = sub.add_parser('setup', help='Prepare local role accounts and save private login details')
+    p_setup.add_argument('--credentials-file', help='Private output JSON; default: beside the selected database')
 
     p_add = sub.add_parser("add", help="Create a new user")
     p_add.add_argument("--username", required=True)
     p_add.add_argument("--role", required=True, choices=["operator", "zootechnician", "veterinarian", "manager"])
-    p_add.add_argument("--password", required=True)
+    p_add.add_argument("--password", help='Omit to enter without exposing the password in command history')
 
     p_cp = sub.add_parser("change-password", help="Change user password")
     p_cp.add_argument("--username", required=True)
-    p_cp.add_argument("--password", required=True)
+    p_cp.add_argument("--password", help='Omit to enter without exposing the password in command history')
 
     p_del = sub.add_parser("delete", help="Delete a user")
     p_del.add_argument("--username", required=True)
 
     args = parser.parse_args()
+    if args.db:
+        db.DB_PATH = Path(args.db).expanduser().resolve()
+    if args.command in ('add','change-password') and args.password is None:
+        args.password=getpass.getpass('Password (at least 8 characters): ')
     db.init_db()
 
-    dispatch = {"list": cmd_list, "add": cmd_add, "change-password": cmd_change_password, "delete": cmd_delete}
+    dispatch = {"list": cmd_list, 'setup': cmd_setup, "add": cmd_add, "change-password": cmd_change_password, "delete": cmd_delete}
     dispatch[args.command](args)
 
 

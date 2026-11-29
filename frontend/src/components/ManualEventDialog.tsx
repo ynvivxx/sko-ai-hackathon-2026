@@ -5,10 +5,11 @@ import { ApiError, cancelEvent, correctEvent, getAnimal, getEventHistory, type E
 import { changedEventData, currentEventValues, editableEventFields, eventFieldStep } from '../lib/eventFields'
 import { animalChoiceLabel, dateLabel, EVENT_LABELS, eventFacts, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 import { canChangeEvent } from '../lib/roles'
-import { changedMilkFacts, readMilkFacts } from '../lib/milkRestrictions'
+import { changedMilkFacts, readMilkFacts, mergeMilkFacts, MILK_FACT_LABELS } from '../lib/milkRestrictions'
 import MilkWithdrawalFields from './MilkWithdrawalFields'
 import AnimalSelector from './AnimalSelector'
 import ManualEventHistory from './ManualEventHistory'
+import { applyEventValue, mergeEventEdit } from '../lib/mergeEdits'
 
 export type ManualEventAction = { kind: 'correct' | 'cancel' | 'history'; event: EventItem }
 
@@ -28,6 +29,13 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
 }) {
   const queryClient = useQueryClient()
   const [event, setEvent] = useState(action.event)
+  const [draftEvent,setDraftEvent] = useState(action.event)
+  const submittedCorrection = useRef<EventCorrection | null>(null)
+  const [eventCollisions,setEventCollisions] = useState<{key:string;local:unknown;remote:unknown}[]>([])
+  const [milkDraft, setMilkDraft] = useState(action.event.data as unknown as MilkFacts)
+  const submittedMilk = useRef<MilkFacts | null>(null)
+  const [milkFormKey, setMilkFormKey] = useState(0)
+  const [milkCollisions, setMilkCollisions] = useState<{ key: keyof MilkFacts; local: MilkFacts[keyof MilkFacts]; remote: MilkFacts[keyof MilkFacts] }[]>([])
   const [choice, setChoice] = useState<AnimalChoice | null | undefined>(undefined)
   const [note, setNote] = useState('')
   const [formError, setFormError] = useState('')
@@ -36,16 +44,17 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
   const correcting = action.kind === 'correct'
   const treatment = correcting && event.type === 'treatment'
   const fields = milkConfirmation ? [] : editableEventFields(event.type).filter(field => !treatment || field.key !== 'milk_withhold_days')
-  const values = currentEventValues(event.type, event.data)
+  const values = currentEventValues(event.type, draftEvent.data)
   const currentAnimalId = event.animalId || animal.id
+  const draftAnimalId = draftEvent.animalId || currentAnimalId
   const animalQuery = useQuery({
-    queryKey: ['animal', currentAnimalId],
-    queryFn: () => getAnimal(currentAnimalId),
-    enabled: currentAnimalId !== animal.id,
+    queryKey: ['animal', draftAnimalId],
+    queryFn: () => getAnimal(draftAnimalId),
+    enabled: draftAnimalId !== animal.id,
   })
   const identity = animalQuery.data?.identity
-  const owner = currentAnimalId === animal.id ? animal : {
-    id: currentAnimalId, inventoryNumber: identity?.inventoryNumber ?? null, name: identity?.name ?? null, inj: identity?.inj ?? null,
+  const owner = draftAnimalId === animal.id ? animal : {
+    id: draftAnimalId, inventoryNumber: identity?.inventoryNumber ?? null, name: identity?.name ?? null, inj: identity?.inj ?? null,
   }
   const selected = choice === undefined ? owner : choice
   const canSubmit = canChangeEvent(role, event)
@@ -64,9 +73,22 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
     retry: false,
     mutationFn: () => getEventHistory(event.id),
     onSuccess: ({ event: latest }) => {
+      if (milkConfirmation && submittedMilk.current) {
+        const remote = latest.data as unknown as MilkFacts
+        const local = submittedMilk.current
+        const merged = mergeMilkFacts(event.data as unknown as MilkFacts, local, remote)
+        setMilkDraft(merged.facts)
+        setMilkCollisions(merged.conflicts.map(key => ({ key, local: local[key], remote: remote[key] })))
+        setMilkFormKey(k => k + 1)
+        submittedMilk.current = null
+      } else {
+        const merged = mergeEventEdit(event,submittedCorrection.current ?? {version:event.version ?? 1,note:''},latest)
+        setDraftEvent(merged.draft)
+        setEventCollisions(merged.conflicts)
+        setMilkFormKey(k=>k+1)
+      }
       setEvent(latest)
       setChoice(undefined)
-      setNote('')
       setFormError('')
       setRefreshed(true)
       update.reset()
@@ -80,7 +102,7 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
 
   function submit(formEvent: FormEvent<HTMLFormElement>) {
     formEvent.preventDefault()
-    if (requestPending.current || changedElsewhere || !canSubmit || typeof event.version !== 'number') return
+    if (requestPending.current || changedElsewhere || milkCollisions.length || eventCollisions.length || !canSubmit || typeof event.version !== 'number') return
     setFormError('')
     if (!milkConfirmation && !note.trim()) { setFormError('Укажите основание.'); return }
     const body: EventCorrection = { version: event.version, note: note.trim() }
@@ -98,6 +120,7 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
         const data: NonNullable<EventCorrection['data']> = changedEventData(event.type, event.data, submittedValues)
         if (treatment) {
           const facts = readMilkFacts(form, milkConfirmation)
+          if (milkConfirmation) submittedMilk.current = facts
           Object.assign(data, changedMilkFacts(event.data, facts))
           if (milkConfirmation && facts.withdrawal_note) body.note = facts.withdrawal_note
         }
@@ -109,17 +132,37 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
       if (!body.data && !body.date && !body.animalId) { setFormError('Сведения события не изменены.'); return }
     }
     requestPending.current = true
+    submittedCorrection.current = body
     onBusy(true)
     update.mutate(body)
   }
 
   return <form className="manual-event-form" onSubmit={submit}>
     {event.recordStatus === 'cancelled' && <p className="event-form-warning" role="status">Запись уже отменена. Её можно посмотреть в истории изменений.</p>}
-    {refreshed && <p className="event-form-warning" role="status">Сведения перечитаны из актуальной версии. Поля формы обновлены. Проверьте и сохраните.</p>}
-    <fieldset key={milkConfirmation ? `milk-${event.version}` : event.version} className="manual-event-fields" disabled={busy || changedElsewhere || !canSubmit}>
+    {refreshed && <p className="event-form-warning" role="status">Неизменённые поля обновлены с сервера, ваши изменения и основание сохранены. Расхождения одного поля требуют выбора. Проверьте и сохраните.</p>}
+    {eventCollisions.map(item=><div className="event-form-warning" role="group" key={item.key}>
+      <p>Разные изменения: {item.key==='date' ? 'Дата события' : item.key==='animalId' ? 'Животное' : fields.find(field=>field.key===item.key.slice(5))?.label ?? MILK_FACT_LABELS[item.key.slice(5) as keyof MilkFacts] ?? item.key.slice(5)}</p>
+      {(['local','remote'] as const).map(origin=><button type="button" className="btn-secondary" key={origin} onClick={()=>{
+        setDraftEvent(previous=>applyEventValue(previous,item.key,item[origin]))
+        setEventCollisions(previous=>previous.filter(other=>other.key!==item.key));setMilkFormKey(k=>k+1)
+      }}>{origin==='local' ? 'Оставить моё' : 'Принять с сервера'}: {item[origin] == null ? 'Не указано' : String(item[origin])}</button>)}
+    </div>)}
+    {milkCollisions.map(item => <div className="event-form-warning" key={item.key} role="group" aria-label={'Конфликт: ' + MILK_FACT_LABELS[item.key]}>
+      <p><strong>{MILK_FACT_LABELS[item.key]}</strong> изменено вами и другим сотрудником.</p>
+      {(['local','remote'] as const).map(origin => {
+        const value = item[origin]
+        const label = value == null || value === '' ? 'Не указано' : typeof value === 'boolean' ? value ? 'Завершено' : 'Продолжается' : String(value)
+        return <button type="button" className="btn-secondary" key={origin} onClick={() => {
+          setMilkDraft(previous => ({ ...previous, [item.key]: value }))
+          setMilkCollisions(previous => previous.filter(other => other.key !== item.key))
+          setMilkFormKey(k => k + 1)
+        }}>{origin === 'local' ? 'Оставить моё' : 'Принять с сервера'}: {label}</button>
+      })}
+    </div>)}
+    <fieldset key={`${event.version}-${milkFormKey}`} className="manual-event-fields" disabled={busy || changedElsewhere || milkCollisions.length > 0 || eventCollisions.length > 0 || !canSubmit}>
       {!milkConfirmation && (correcting ? <>
         <div className="manual-event-animal"><p className="label">Животное</p><AnimalSelector selected={selected} onSelect={setChoice} /></div>
-        <label><span className="label">Дата события *</span><input className="input" type="date" name="event-date" defaultValue={event.date ?? ''} required /></label>
+        <label><span className="label">Дата события *</span><input className="input" type="date" name="event-date" defaultValue={draftEvent.date ?? ''} required /></label>
         {fields.map(field => <label key={field.key}>
           <span className="label">{field.label}{field.required ? ' *' : ''}</span>
           <input className="input" type={field.type ?? 'text'} name={field.key} required={field.required} defaultValue={values[field.key] ?? ''}
@@ -134,16 +177,16 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
         </dl>
       </div>)}
       {treatment && (milkConfirmation
-        ? <div className="manual-event-animal"><MilkWithdrawalFields initial={event.data as Partial<MilkFacts>} required /></div>
+        ? <div className="manual-event-animal"><MilkWithdrawalFields initial={milkDraft} required /></div>
         : <details className="manual-event-animal milk-other-treatments">
           <summary>Сведения об ограничении по молоку</summary>
-          <MilkWithdrawalFields initial={event.data as Partial<MilkFacts>} />
+          <MilkWithdrawalFields initial={draftEvent.data as Partial<MilkFacts>} />
         </details>)}
       {!milkConfirmation && <label className="manual-event-reason"><span className="label">Основание *</span><textarea className="input" rows={3} maxLength={2000} required
         value={note} onChange={input => setNote(input.target.value)} /></label>}
     </fieldset>
     {formError && <p className="event-form-error" role="alert">{formError}</p>}
-    {update.error && <p className="event-form-error" role="alert">{conflict ? 'Запись уже изменил другой сотрудник. Нажмите «Перечитать запись» — поля формы обновятся из актуальной версии (локальный ввод будет заменён).' : update.error.message}</p>}
+    {update.error && <p className="event-form-error" role="alert">{conflict ? 'Запись уже изменил другой сотрудник. Перечитайте запись для сопоставления ваших изменений с актуальными.' : update.error.message}</p>}
     {reread.error && <p className="event-form-error" role="alert">Не удалось перечитать запись. {reread.error.message}</p>}
     <div className="manual-event-footer">
       {changedElsewhere && <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
@@ -152,7 +195,7 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
         onBusy(true)
         reread.mutate()
       }}>{reread.isPending ? 'Читаем запись…' : 'Перечитать запись'}</button>}
-      <button type="submit" className={correcting ? 'btn-primary' : 'btn-danger'} disabled={busy || changedElsewhere || !canSubmit || (!milkConfirmation && ((correcting && !selected) || !note.trim()))}>
+      <button type="submit" className={correcting ? 'btn-primary' : 'btn-danger'} disabled={busy || changedElsewhere || milkCollisions.length > 0 || eventCollisions.length > 0 || !canSubmit || (!milkConfirmation && ((correcting && !selected) || !note.trim()))}>
         {update.isPending ? 'Сохраняем…' : milkConfirmation ? 'Сохранить уточнение' : correcting ? 'Сохранить исправление' : 'Отменить запись'}
       </button>
     </div>

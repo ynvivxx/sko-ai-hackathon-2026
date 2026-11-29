@@ -4,13 +4,38 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 const typescript = await readFile(new URL('../src/lib/milkRestrictions.ts', import.meta.url), 'utf8')
-const { changedMilkFacts, loadMilkPage, readMilkFacts, milkReferenceAt } =
+const { changedMilkFacts, loadMilkPage, readMilkFacts, milkReferenceAt, mergeMilkFacts } =
   await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(typescript)).toString('base64'))
 
 const counts = { restricted: 2, needs_review: 3, no_recorded_restriction: 7 }
 const keys = Object.keys(counts)
 const all = keys.flatMap(status => Array.from({ length: counts[status] }, (_, index) => ({ id: status + index, status })))
 const at = '2026-11-28T12:00:00+05:00'
+
+test('409 reread preserves a local note and accepts a newer waiting period instead of restoring five days', () => {
+  const base = { treatment_completed: true, milk_withhold_days: 5, withdrawal_note: 'Исходное основание', last_administration_at: '2026-11-27T10:00:00+05:00', milk_restriction_until: null }
+  const result = mergeMilkFacts(base, { ...base, withdrawal_note: 'Моё уточнение' }, { ...base, milk_withhold_days: 9 })
+  assert.equal(result.facts.milk_withhold_days, 9)
+  assert.equal(result.facts.withdrawal_note, 'Моё уточнение')
+  assert.equal(result.facts.milk_restriction_until, null)
+  assert.deepEqual(result.conflicts, [])
+})
+
+test('concurrent changes of the same fact require explicit choice; zero and clearing remain changes', () => {
+  const base = { milk_withhold_days: 5, withdrawal_note: 'Исходное', last_administration_at: null }
+  const result = mergeMilkFacts(base, { ...base, milk_withhold_days: 0, withdrawal_note: null }, { ...base, milk_withhold_days: 9 })
+  assert.deepEqual(result.conflicts, ['milk_withhold_days'])
+  assert.equal(result.facts.milk_withhold_days, 0)
+  assert.equal(result.facts.withdrawal_note, null)
+  assert.deepEqual(mergeMilkFacts(base, { ...base, milk_withhold_days: 9 }, { ...base, milk_withhold_days: 9 }).conflicts, [])
+})
+
+test('equivalent timestamp encodings do not create a false conflict', () => {
+  const base = { last_administration_at: '2026-11-27T10:00:00+05:00' }
+  const result = mergeMilkFacts(base, { last_administration_at: '2026-11-27T10:00:00.000+05:00' }, { last_administration_at: '2026-11-27T11:00:00+05:00' })
+  assert.equal(result.facts.last_administration_at, '2026-11-27T11:00:00+05:00')
+  assert.deepEqual(result.conflicts, [])
+})
 
 test('passport historical cutoff follows the farm day; today never advances to tonight', () => {
   const now = new Date('2026-11-27T19:01:00Z')

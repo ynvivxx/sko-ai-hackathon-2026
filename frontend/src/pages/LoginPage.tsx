@@ -1,17 +1,19 @@
 import { useState } from 'react'
 import { LockKeyhole } from 'lucide-react'
-import { Navigate } from 'react-router-dom'
+import { Navigate, useSearchParams } from 'react-router-dom'
+import { loginDestination } from '../lib/loginDestination'
 import { Brand } from '../components/Layout'
 import { useAuth } from '../contexts/AuthContext'
 import { ApiError, NetworkError } from '../lib/api'
 
 export default function LoginPage() {
   const { user, login } = useAuth()
+  const [params] = useSearchParams()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  if (user) return <Navigate to="/" replace />
+  if (user) return <Navigate to={loginDestination(params.get('next'))} replace />
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -36,6 +38,7 @@ export default function LoginPage() {
         <div className="metric-icon green"><LockKeyhole size={21} aria-hidden="true" /></div>
         <h1>Вход в BoviID</h1>
         <p>Войдите, чтобы открыть реестр и паспорта животных.</p>
+        <p className="text-sm text-slate-600">Учётную запись выдаёт администратор. При локальном запуске данные входа указаны в терминале сервера: start.bat сохраняет их в частный файл рядом с базой, demo.py выводит при запуске.</p>
         <form onSubmit={submit}>
           <label><span className="label">Логин</span><input className="input" value={username} onChange={event => setUsername(event.target.value)} autoComplete="username" required /></label>
           <label><span className="label">Пароль</span><input className="input" type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" required /></label>

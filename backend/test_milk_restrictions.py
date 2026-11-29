@@ -15,6 +15,21 @@ from test_passport_ui import fixture
 
 
 class MilkRestrictions(unittest.TestCase):
+    def test_unassigned_queue_matches_treatment_counter_and_excludes_other_events(self):
+        at='2022-01-07T10:00:00+05:00'
+        summary=self.client.get('/api/milk-restrictions',params={'at':at},headers=self.vet).json()
+        queue=self.client.get('/api/problems',params={'unassigned_treatments':'true','as_of':at[:10],'import_id':self.iid},headers=self.vet)
+        self.assertEqual(queue.status_code,200,queue.text)
+        self.assertEqual(queue.json()['relatedTreatmentCount'],summary['unassignedTreatments'])
+        self.assertEqual(queue.json()['relatedTreatmentCount'],1)
+        self.assertTrue(all(problem['source']['sheet']=='Ветжурнал' for problem in queue.json()['items']))
+        with db.connect() as conn:
+            pending=conn.execute("SELECT id FROM events WHERE type='treatment' AND animal_id IS NULL").fetchone()[0]
+        response=self.client.post(f'/api/events/{pending}/rebind',headers=self.roles['zootechnician'],json={'animalId':self.animal,'note':'Учебное подтверждение'})
+        self.assertEqual(response.status_code,200,response.text)
+        queue=self.client.get('/api/problems',params={'unassigned_treatments':'true','as_of':at[:10]},headers=self.vet).json()
+        self.assertEqual(queue['relatedTreatmentCount'],0)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='bovid_milk_')
         self.original = db.DB_PATH
@@ -139,7 +154,8 @@ class MilkRestrictions(unittest.TestCase):
         response=self.client.get('/api/milk-restrictions',headers=self.vet,params={'at':'2022-01-07T10:00:00+05:00','limit':1})
         self.assertEqual(response.status_code,200,response.text)
         result=response.json()
-        self.assertEqual(result['total'],1);self.assertEqual(result['counts']['needs_review'],1)
+        # The other animal's undated registry exit cannot exclude it in 2022.
+        self.assertEqual(result['total'],2);self.assertEqual(result['counts']['needs_review'],1)
         self.assertEqual(result['unassignedTreatments'],1)
         self.assertIn('animalStatus',result['items'][0])
         response=self.client.get('/api/milk-restrictions',headers=self.vet,params={'include_exited':'true','status':'no_recorded_restriction'})

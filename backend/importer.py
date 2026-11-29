@@ -470,14 +470,12 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
         db.execute("BEGIN")
 
         # ── Check for duplicate file (same hash, same importer_ver, already completed) ──
+        existing = None
         if not reprocess:
             existing = db.execute(
                 "SELECT id FROM imports WHERE file_hash=? AND importer_ver=? AND status IN ('completed', 'partial') LIMIT 1",
                 (file_hash, IMPORTER_VERSION),
             ).fetchone()
-            if existing:
-                db.close()
-                return existing["id"]
 
         wb = load_workbook(str(path), read_only=True, data_only=True)
 
@@ -548,11 +546,14 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                 )
             # Check that at least one non-blank data row exists
             has_data_row = False
+            has_identifiable_row = False
             for reg_row_values in reg_rows_iter:
                 reg_row_dict = dict(zip([text(h) for h in raw_reg_headers], reg_row_values))
                 if not _is_blank_row(reg_row_dict):
                     has_data_row = True
-                    break
+                    if normalize_key(first(reg_row_dict, 'Инв. №')) or normalize_key(first(reg_row_dict, 'ИНЖ')):
+                        has_identifiable_row = True
+                        break
             reg_rows_iter.close()
             if not has_data_row:
                 db.execute(
@@ -569,9 +570,24 @@ def import_workbook(path: Path, db_path=None, allow_partial: bool = False, repro
                     "Лист «Реестр» не содержит ни одной строки с данными (только заголовки или пустые строки). "
                     "Импорт отклонён для защиты действующего реестра."
                 )
+            if not has_identifiable_row:
+                db.execute(
+                    "INSERT INTO imports (id,file_name,file_hash,status,importer_ver,imported_at,counts_json,problems_json) "
+                    "VALUES (?,?,?,'failed',?,?,'{}',?)",
+                    (import_id,path.name,file_hash,IMPORTER_VERSION,imported_at,
+                     json.dumps({'Реестр':'NO_USABLE_REGISTRY'},ensure_ascii=False)),
+                )
+                db.execute('COMMIT')
+                raise ValueError('NO_USABLE_REGISTRY: В реестре нет строк с ИНЖ или инвентарным номером. '
+                                 'Кличка или примечание без идентификатора не могут заменить действующий реестр.')
             # Reopen workbook to reset iteration (read_only workbooks don't rewind)
             wb.close()
             wb = load_workbook(str(path), read_only=True, data_only=True)
+
+        # Validate even a hash already processed by an older implementation.
+        # Reuse must not bypass the registry safeguards.
+        if existing:
+            return existing['id']
 
         status_initial = "partial" if missing_sheets else "processing"
         db.execute(

@@ -86,7 +86,7 @@ test('passport event requests preserve server paging and send comma-separated ty
     requests.push(new URL(url))
     return new Response(JSON.stringify({items: [], total: 0}), {status: 200})
   })
-  const context = {import_id: 'case-import', newest_first: true, limit: 30, offset: 30}
+  const context = {import_id: 'case-import', newest_first: true, limit: 30, offset: 30, as_of: '2022-02-01'}
   await api.getAnimalEvents('animal-1', {...context, event_type: 'milk_test'})
   await api.getAnimalEvents('animal-1', {...context, event_types: ['insemination', 'calving']})
   assert.equal(requests[0].searchParams.get('event_type'), 'milk_test')
@@ -99,6 +99,7 @@ test('passport event requests preserve server paging and send comma-separated ty
     assert.equal(url.searchParams.get('newest_first'), 'true')
     assert.equal(url.searchParams.get('limit'), '30')
     assert.equal(url.searchParams.get('offset'), '30')
+    assert.equal(url.searchParams.get('as_of'), '2022-02-01')
   }
 })
 

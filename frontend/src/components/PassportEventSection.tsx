@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import DataNotice from './DataNotice'
 import { problemGuidance } from '../lib/dataGuidance'
 import { useQuery } from '@tanstack/react-query'
@@ -94,22 +95,26 @@ export function EventsTable({ items, milk, label, onSource, role, onAction }: {
   </div>
 }
 
-export default function PassportEventSection({ animal, importId, tab, offset, onOffset, onSource }: {
+export default function PassportEventSection({ animal, importId, asOf, tab, offset, onOffset, onSource }: {
   animal: AnimalChoice
   importId?: string
+  asOf?: string
   tab: PassportEventTab
   offset: number
   onOffset: (offset: number) => void
   onSource: (id: string) => void
 }) {
   const { user } = useAuth()
+  const [params, setParams] = useSearchParams()
+  const fullHistory = params.get('history') === 'all'
+  const cutoff = fullHistory ? undefined : asOf
   const [action, setAction] = useState<ManualEventAction | null>(null)
   const [notice, setNotice] = useState('')
   const animalId = animal.id
   const filter = tab.types.length === 2 ? { event_types: tab.types } : { event_type: tab.types[0] }
   const query = useQuery({
-    queryKey: ['animal-events', animalId, tab.key, offset, importId, 'include-cancelled'],
-    queryFn: () => getAnimalEvents(animalId, { ...filter, import_id: importId, newest_first: true, include_cancelled: true, limit: EVENTS_PER_PAGE, offset }),
+    queryKey: ['animal-events', animalId, tab.key, offset, importId, 'include-cancelled', cutoff],
+    queryFn: () => getAnimalEvents(animalId, { ...filter, import_id: importId, as_of: cutoff, newest_first: true, include_cancelled: true, limit: EVENTS_PER_PAGE, offset }),
   })
   const invalidPage = query.data && !eventPageMatches(query.data, tab.types)
   const page = invalidPage ? undefined : query.data
@@ -118,7 +123,16 @@ export default function PassportEventSection({ animal, importId, tab, offset, on
   return <section className="panel">
     <div className="panel-heading history-heading">
       <div><h2><History size={20} aria-hidden="true" />{tab.label}{page && <span className="history-count" aria-label={'Количество записей: ' + number.format(total)}>{number.format(total)}</span>}</h2>
-        {page && <p>Полная история от новых записей к ранним, включая отменённые. Дата среза влияет на состояние, а не на этот список.</p>}
+        <label className="label">Период событий <select className="select" value={fullHistory ? 'all' : 'as_of'} onChange={event => {
+          const mode = event.target.value
+          setParams(previous => {
+            const next = new URLSearchParams(previous)
+            next.set('history', mode)
+            next.delete('event_offset')
+            return next
+          })
+        }}><option value="as_of">На дату среза{asOf ? ' · ' + dateLabel(asOf) : ''}</option><option value="all">Вся история</option></select></label>
+        {page && <p>{fullHistory ? 'Вся история, включая поздние и недатированные записи.' : 'Только датированные события не позже выбранной даты; недатированные доступны во всей истории.'} Отменённые записи обозначены отдельно.</p>}
       </div>
     </div>
     {query.isLoading && <p className="section-note" role="status">Загрузка событий…</p>}

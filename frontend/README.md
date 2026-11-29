@@ -4,7 +4,7 @@ React, TypeScript, Vite, Tailwind, TanStack Query, React Router. Для жюри
 
 ## Разработка
 
-Node.js 20.19+ (ветка 20) либо 22.12+. Из frontend:
+Node.js 22.13+. Из frontend:
 
 ```sh
 npm ci

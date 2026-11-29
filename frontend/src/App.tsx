@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import Layout from './components/Layout'
 import LoginPage from './pages/LoginPage'
@@ -11,6 +11,7 @@ import MilkRestrictionsPage from './pages/MilkRestrictionsPage'
 
 function ProtectedRoutes() {
   const { user, checking } = useAuth()
+  const location = useLocation()
   if (checking) {
     return (
       <div className="flex items-center justify-center h-screen bg-surface text-text-secondary text-sm">
@@ -18,7 +19,7 @@ function ProtectedRoutes() {
       </div>
     )
   }
-  if (!user) return <Navigate to="/login" replace />
+  if (!user) return <Navigate to={'/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash)} replace />
   return (
     <Layout>
       <Routes>

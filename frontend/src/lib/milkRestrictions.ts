@@ -64,6 +64,20 @@ export function milkTimeParts(value?: string | null) {
   return { date: m?.[1] ?? '', time: m?.[2] ?? '', offset: m?.[3] === 'Z' ? '+00:00' : m?.[3] ?? '+05:00' }
 }
 
+export function milkDateInput(value: string): string {
+  const raw = value.trim()
+  const local = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(raw)
+  const iso = local ? `${local[3]}-${local[2]}-${local[1]}` : raw
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) throw new Error('Укажите дату целиком: ДД.ММ.ГГГГ.')
+  const instant = new Date(iso + 'T00:00:00Z')
+  if (!Number.isFinite(instant.getTime()) || instant.toISOString().slice(0,10) !== iso) throw new Error('Такой календарной даты не существует.')
+  return iso
+}
+
+export function milkDateDisplay(iso: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso.slice(8,10) + '.' + iso.slice(5,7) + '.' + iso.slice(0,4) : iso
+}
+
 export function readMilkFacts(form: FormData, requireConfirmation: boolean): MilkFacts {
   const field = (name: string) => String(form.get(name) ?? '').trim()
   const timestamp = (prefix: string, label: string) => {
@@ -74,7 +88,7 @@ export function readMilkFacts(form: FormData, requireConfirmation: boolean): Mil
     if (!date || !time || !/^[+-](?:[01]\d|2[0-3]):[0-5]\d$/.test(offset)) {
       throw new Error(label + '. Укажите дату, время и часовой пояс, например +05:00.')
     }
-    return date + 'T' + (time.length === 5 ? time + ':00' : time) + offset
+    return milkDateInput(date) + 'T' + (time.length === 5 ? time + ':00' : time) + offset
   }
   const completed = field('treatment_completed')
   const note = field('withdrawal_note')
@@ -104,6 +118,29 @@ export function changedMilkFacts(original: Record<string, unknown>, facts: MilkF
     }
     return next !== previous
   }))
+}
+
+export function mergeMilkFacts(base: MilkFacts, local: MilkFacts, remote: MilkFacts) {
+  const comparable = (key: keyof MilkFacts, value: unknown) => {
+    if (value == null || value === '') return null
+    if ((key === 'last_administration_at' || key === 'milk_restriction_until') && typeof value === 'string') {
+      const instant = Date.parse(value)
+      if (Number.isFinite(instant)) return instant
+    }
+    return value
+  }
+  const facts = { ...remote }
+  const conflicts: (keyof MilkFacts)[] = []
+  for (const key of Object.keys(MILK_FACT_LABELS) as (keyof MilkFacts)[]) {
+    const original = comparable(key, base[key])
+    const mine = comparable(key, local[key])
+    const latest = comparable(key, remote[key])
+    if (mine === original) continue
+    if (latest !== original && mine !== latest) conflicts.push(key)
+    // Keep the validated local draft; conflicting values require an explicit choice.
+    Object.assign(facts, { [key]: local[key] })
+  }
+  return { facts, conflicts }
 }
 
 type ReadMilkPage = (params: MilkRestrictionListParams) => Promise<MilkRestrictionList>

@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { importFile, getImports, type ImportSummary, ApiError, NetworkError } from '../lib/api'
+import { previewImportFile, getImportPreview, confirmImportPreview, activateImport, getImports, type ImportSummary, ApiError, NetworkError } from '../lib/api'
+import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import DataNotice from '../components/DataNotice'
 import { oldImportGuidance } from '../lib/dataGuidance'
@@ -114,6 +115,8 @@ function ImportResult({ imp }: { imp: ImportSummary }) {
 
 export default function ImportPage() {
   const { user } = useAuth()
+  const [params,setParams] = useSearchParams()
+  const previewId = params.get('preview') ?? ''
   const canImport = user?.role === 'zootechnician'
   const busy = useRef(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -121,6 +124,9 @@ export default function ImportPage() {
   const fileRef = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [activating,setActivating] = useState(false)
+  const [accepted,setAccepted] = useState(false)
+  const [restoreId,setRestoreId] = useState('')
   const [elapsed, setElapsed] = useState(0)
   const [result, setResult] = useState<ImportSummary | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -133,15 +139,19 @@ export default function ImportPage() {
     staleTime: 60_000,
   })
 
-  const savedResult = imports?.find(item => item.status === 'completed') ?? null
-  const shownResult = result ?? savedResult
+  const savedResult = imports?.find(item => item.isActive) ?? null
+  const previewQuery = useQuery({queryKey:['import-preview',previewId],queryFn:()=>getImportPreview(previewId),enabled:canImport && !!previewId})
+  const preview = previewQuery.data
+  const shownResult = preview?.status === 'ready' ? preview.summary : result ?? preview?.result ?? savedResult
+  const stalePreview = !!preview && imports !== undefined && preview.baseImportId !== (savedResult?.id ?? null)
+  useEffect(()=>setAccepted(false),[previewId])
 
   // Elapsed timer during upload
   useEffect(() => {
-    if (!uploading) return
+    if (!uploading && !activating) return
     const t = setInterval(() => setElapsed(e => e + 1), 1000)
     return () => clearInterval(t)
-  }, [uploading])
+  }, [uploading,activating])
 
   const handleUpload = async () => {
     if (busy.current) return
@@ -156,11 +166,10 @@ export default function ImportPage() {
     setElapsed(0)
     setUploading(true)
     try {
-      const imp = await importFile(file, reprocess)
-      setResult(imp)
-      setNotice(imp.reused
-        ? `Содержимое «${file.name}» уже загружено. Повторных записей не создано. Для нового расчёта включите повторную обработку.`
-        : `Книга «${file.name}» обработана. Данные доступны в разделе «Животные».`)
+      const imp = await previewImportFile(file, reprocess)
+      setParams({preview:imp.previewId})
+      qc.setQueryData(['import-preview',imp.previewId],imp)
+      setNotice('Книга проверена на копии базы. Действующий реестр ещё не изменён. Проверьте результат и подтвердите активацию ниже.')
       await qc.invalidateQueries()
     } catch (err) {
       if (err instanceof ApiError) {
@@ -176,15 +185,38 @@ export default function ImportPage() {
     }
   }
 
+  const activate = async (restore: boolean) => {
+    if (busy.current || !canImport) return
+    if (!restore && (!preview || !accepted || stalePreview)) return
+    if (restore && !restoreId) return
+    busy.current=true; setActivating(true); setElapsed(0); setError(null)
+    try {
+      if (restore) {
+        await activateImport(restoreId,savedResult?.id ?? null)
+        setResult(imports?.find(item=>item.id===restoreId) ?? null)
+        setParams({}); setRestoreId('')
+        setNotice('Выбран предыдущий реестр. Исходники и ручные события не удалены.')
+      } else {
+        const active = await confirmImportPreview(preview!.previewId)
+        setResult(active); setParams({})
+        setNotice('Книга активирована. Новый реестр доступен всем ролям на этом сервере.')
+      }
+      await qc.invalidateQueries()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось изменить действующий набор.')
+      await refreshHistory()
+    } finally {busy.current=false;setActivating(false);setAccepted(false)}
+  }
+
   return (
     <div className="max-w-5xl space-y-5">
       <section className="panel p-5 space-y-4">
-        <div><h1>Загрузить новую книгу</h1><p className="text-text-secondary mt-1">Выберите файл и нажмите «Загрузить». Сохранённые ранее данные показаны отдельно ниже.</p></div>
+        <div><h1>Загрузить новую книгу</h1><p className="text-text-secondary mt-1">Сначала проверяем книгу на копии базы. Действующий реестр изменится только после вашего подтверждения. При активации обработка выполняется повторно с учётом свежих записей сотрудников.</p></div>
         {!canImport && <p className="text-warn-text bg-warn-bg border border-warn-border rounded p-3">Ваша роль позволяет просматривать результаты. Загрузку выполняет зоотехник.</p>}
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void handleUpload() }}>
           <label className="block"><span className="label">Новая книга Excel (.xlsx)</span><input
             ref={fileRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            disabled={uploading || !canImport}
+            disabled={uploading || activating || !canImport}
             className="file-picker block w-full text-sm border border-border-field rounded-lg p-4 file:mr-3 file:border-0 file:rounded-md file:bg-primary file:px-3 file:py-2 file:text-white"
             onChange={event => { setFile(event.target.files?.[0] ?? null); setError(null); setNotice(null) }}
           /></label>
@@ -197,10 +229,27 @@ export default function ImportPage() {
         {notice && <div role="status" className="p-3 text-ok-text bg-ok-bg border border-ok-border rounded">{notice}</div>}
         <details className="text-xs text-text-secondary"><summary className="cursor-pointer">Какую структуру принимает импорт</summary><p className="mt-2">Ожидаются листы: Реестр, Осеменения, Отёлы, Контрольные дойки, Ветжурнал, Ветмероприятия, Перемещения, Выбытие. Быки — справочник. Названия колонок должны соответствовать шаблону кейса. Произвольная таблица автоматически не преобразуется.</p></details>
       </section>
+      {canImport && previewId && previewQuery.isPending && <p role="status">Восстанавливаем результат проверки…</p>}
+      {canImport && previewQuery.error && <p role="alert" className="text-err-text">Не удалось открыть проверку: {previewQuery.error.message}. Можно загрузить книгу заново.</p>}
+      {preview?.status === 'ready' && <section className="panel p-4 space-y-3">
+        <h2>Проверка перед активацией · {preview.fileName}</h2>
+        <p>Карточек в действующем реестре: <strong>{fmt(preview.delta.before)}</strong> → в новой книге: <strong>{fmt(preview.delta.after)}</strong>.</p>
+        <p>Добавится в набор: {fmt(preview.delta.added)} · не войдёт в новый набор: {fmt(preview.delta.removed)}. Исторические импорты не удаляются.</p>
+        <p className="text-sm text-text-secondary">Результат и предупреждения по листам показаны ниже. Подтверждение доступно до {new Date(preview.expiresAt).toLocaleString('ru-RU')}.</p>
+        {stalePreview && <p role="alert" className="text-err-text">Действующий реестр изменился после проверки. Загрузите книгу заново для сравнения с актуальным набором.</p>}
+        <label className="flex gap-2"><input type="checkbox" checked={accepted} disabled={activating || stalePreview} onChange={event=>setAccepted(event.target.checked)} />Я проверил результат и подтверждаю замену действующего реестра.</label>
+        <button type="button" className="btn-primary" disabled={!accepted || stalePreview || activating || uploading} onClick={()=>void activate(false)}>{activating ? `Активируем · ${elapsed} с` : 'Подтвердить и активировать'}</button>
+      </section>}
       <section>
-        <div className="flex justify-between gap-3 items-center"><div><h2 className="font-semibold">Данные, уже сохранённые в базе</h2><p className="text-xs text-text-secondary mt-1">Этот отчёт не означает, что файл выбран для новой загрузки. Очистка выбора не удаляет историю.</p></div><button className="btn-secondary" disabled={uploading} onClick={() => refreshHistory()}>Обновить отчёт</button></div>
+        <div className="flex justify-between gap-3 items-center"><div><h2 className="font-semibold">{preview?.status === 'ready' ? 'Результат предварительной проверки' : 'Данные, уже сохранённые в базе'}</h2><p className="text-xs text-text-secondary mt-1">{preview?.status === 'ready' ? 'Ниже показан результат обработки копии. Действующий реестр указан отдельно и ещё не заменён.' : 'Этот отчёт не означает, что файл выбран для новой загрузки. Очистка выбора не удаляет историю.'}</p></div><button className="btn-secondary" disabled={uploading} onClick={() => refreshHistory()}>Обновить отчёт</button></div>
         {historyLoading && <p className="mt-3 text-text-muted">Загрузка истории…</p>}
         {historyError && <p role="alert" className="mt-3 text-err-text">История не загрузилась: {historyError.message}</p>}
+        {savedResult && <p className="mt-3">Действующий реестр: <strong>{savedResult.filename}</strong> · {fmt(savedResult.counts.normalizedAnimals)} карточек.</p>}
+        {canImport && imports && imports.some(item=>item.status==='completed' && !item.isActive) && <div className="panel mt-3 p-3 flex flex-wrap gap-3 items-end">
+          <label><span className="label">Вернуть предыдущий завершённый набор</span><select className="select" value={restoreId} onChange={event=>setRestoreId(event.target.value)} disabled={activating || uploading}>
+            <option value="">Выберите импорт</option>{imports.filter(item=>item.status==='completed' && !item.isActive).map(item=><option key={item.id} value={item.id}>{item.filename} · {new Date(item.importedAt).toLocaleString('ru-RU')} · {fmt(item.counts.normalizedAnimals)} карточек</option>)}
+          </select></label><button className="btn-secondary" disabled={!restoreId || activating || uploading} onClick={()=>void activate(true)}>Вернуть выбранный набор</button>
+        </div>}
         {shownResult ? <ImportResult imp={shownResult} /> : !historyLoading && !historyError && <div className="panel mt-3 p-4 text-text-muted">Успешных импортов пока нет. Загрузите первую книгу.</div>}
       </section>
     </div>

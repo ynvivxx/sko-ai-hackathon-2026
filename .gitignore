@@ -3,6 +3,15 @@
 .env.*
 !.env.example
 .bovid-demo/
+.bovid-import-previews/
+*.accounts.json
+*.accounts.json.tmp
+
+# Local audit scratch files: preserve locally, exclude from release.
+/backend/check_db.py
+/backend/check_db2.py
+/backend/sim_stdout.log
+/backend/sim_stderr.log
 *.key
 *.pem
 

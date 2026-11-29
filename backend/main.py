@@ -20,6 +20,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import import_preview
 import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,7 @@ from manual_resolutions import save_resolution
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
+from passwords import hash_password, verify_password, needs_upgrade
 from passport_fields import corrected_snapshot, FIELDS as CORRECTION_FIELDS
 from passport_fields import field_version
 from animal_domain import parent_references, sex_category
@@ -165,7 +167,7 @@ def _error(status: int, code: str, message: str, details: dict | None = None):
 # ---------------------------------------------------------------------------
 
 def _hash_pw(pw: str) -> str:
-    return hashlib.sha256(pw.encode()).hexdigest()
+    return hash_password(pw)
 
 
 def _create_token(db, user_id: str) -> str:
@@ -242,6 +244,12 @@ def _paginate(sql: str, params: list, limit: int, offset: int, db):
 
 def _current_import_id(db) -> str | None:
     try:
+        selected = db.execute('SELECT import_id FROM active_dataset WHERE singleton_id=1').fetchone()
+        if selected is not None:
+            return selected[0]
+    except sqlite3.OperationalError:
+        pass
+    try:
         pointer = db.execute(
             "SELECT import_id FROM active_import_pointer WHERE singleton_id = 1"
         ).fetchone()
@@ -255,6 +263,13 @@ def _current_import_id(db) -> str | None:
         "SELECT id FROM imports WHERE status='completed' ORDER BY julianday(imported_at) DESC LIMIT 1"
     ).fetchone()
     return row["id"] if row else None
+
+
+def _select_active_import(db, import_id):
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute('INSERT INTO active_dataset(singleton_id,import_id,activated_at) VALUES(1,?,?) '
+               'ON CONFLICT(singleton_id) DO UPDATE SET import_id=excluded.import_id,activated_at=excluded.activated_at',
+               (import_id,now))
 
 
 def _snapshot_for_import(db, animal_id: str, import_id: str, as_of=None) -> dict | None:
@@ -297,6 +312,8 @@ def _audit(db, user: dict | None, action: str, entity: str | None = None,
 def login(payload: dict = Body(...)):
     username = payload.get("username", "")
     password = payload.get("password", "")
+    if not isinstance(username,str) or not isinstance(password,str) or len(username)>200 or len(password)>1024:
+        _error(401,'INVALID_CREDENTIALS','Неверный логин или пароль')
     with connect() as db:
         # Ensure auth_tokens table exists
         db.execute(
@@ -308,11 +325,21 @@ def login(payload: dict = Body(...)):
             )"""
         )
         user = db.execute(
-            "SELECT * FROM users WHERE username=? AND password_hash=?",
-            (username, _hash_pw(password)),
+            "SELECT * FROM users WHERE username=?",
+            (username,),
         ).fetchone()
-        if user is None:
-            _error(401, "INVALID_CREDENTIALS", "РќРµРІРµСЂРЅРѕРµ РёРјСЏ РїРѕР»СЊР·РѕРІР°С‚РµР»СЏ РёР»Рё РїР°СЂРѕР»СЊ")
+        if user is None or not verify_password(user['password_hash'],password):
+            _error(401, "INVALID_CREDENTIALS", "Неверный логин или пароль")
+        defaults = {'operator':'operator123','zootechnician':'zootech123','veterinarian':'vet123','manager':'manager123'}
+        seed_enabled = os.environ.get('BOVID_SEED_USERS','0').strip().lower() in ('1','true','yes')
+        if not seed_enabled and defaults.get(username) == password:
+            _error(403,'UNSAFE_DEMO_CREDENTIALS','Старый общий пароль отключён. Администратор может запустить start.bat: новые данные входа сохраняются в частный файл рядом с базой; путь указан в терминале.')
+        _begin_event_write(db)
+        current = db.execute('SELECT password_hash FROM users WHERE id=?',(user['id'],)).fetchone()
+        if not current or current['password_hash'] != user['password_hash']:
+            _error(401,'CREDENTIALS_CHANGED','Учётные данные изменились. Повторите вход.')
+        if needs_upgrade(user['password_hash']):
+            db.execute('UPDATE users SET password_hash=? WHERE id=?',(hash_password(password),user['id']))
         token = _create_token(db, user["id"])
         return {
             "token": token,
@@ -354,7 +381,7 @@ def health():
 # Imports
 # ---------------------------------------------------------------------------
 
-@app.post("/api/imports")
+@app.post("/api/imports", deprecated=True, description='Совместимый прямой импорт для существующих клиентов. Интерфейс использует /api/import-previews с отдельным подтверждением активации.')
 async def upload_import(
     file: UploadFile = File(...),
     allow_partial: bool = Query(False, description="Разрешить частичный импорт при отсутствии обязательных листов"),
@@ -401,6 +428,8 @@ async def upload_import(
         raise
     except ValueError as exc:
         msg = str(exc)
+        if 'NO_USABLE_REGISTRY' in msg:
+            _error(400,'NO_USABLE_REGISTRY',msg)
         if "INVALID_REGISTRY_HEADERS" in msg or "не содержит обязательных столбцов" in msg:
             _error(400,"INVALID_REGISTRY_HEADERS",msg)
         if "EMPTY_REGISTRY" in msg or "не содержит ни одной строки" in msg or "не содержит строки заголовков" in msg:
@@ -410,8 +439,13 @@ async def upload_import(
         _error(400,"INVALID_WORKBOOK","Не удалось прочитать XLSX. Файл повреждён или не является книгой Excel.")
 
 
-def _run_import_job(content, filename, allow_partial, reprocess, known_ids, user):
+def _run_import_job(content, filename, allow_partial, reprocess, known_ids, user, preview_id=None):
     try:
+        with connect() as db:
+            # Pin the old dataset, including the empty state. A newly completed
+            # import cannot become active via the legacy "latest import" fallback.
+            if db.execute('SELECT 1 FROM active_dataset WHERE singleton_id=1').fetchone() is None:
+                _select_active_import(db,_current_import_id(db))
         with tempfile.TemporaryDirectory() as tmpdir:
             safe_path = Path(tmpdir)/'upload.xlsx'
             safe_path.write_bytes(content)
@@ -422,6 +456,7 @@ def _run_import_job(content, filename, allow_partial, reprocess, known_ids, user
                     db.execute('UPDATE imports SET file_name=? WHERE id=?',(filename,import_id))
                 row = db.execute('SELECT * FROM imports WHERE id=?',(import_id,)).fetchone()
                 if row['status']=='completed':
+                    _select_active_import(db,import_id)
                     db.execute('''CREATE TABLE IF NOT EXISTS active_import_pointer (
                         singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
                         import_id TEXT NOT NULL REFERENCES imports(id), activated_at TEXT NOT NULL)''')
@@ -429,15 +464,30 @@ def _run_import_job(content, filename, allow_partial, reprocess, known_ids, user
                         ON CONFLICT(singleton_id) DO UPDATE SET import_id=excluded.import_id,activated_at=excluded.activated_at''',
                         (import_id,datetime.now(timezone.utc).isoformat()))
                 _audit(db,user,'import_reused' if reused else 'import','import',import_id)
-                return {**_format_import(row),'reused':reused,'submittedFileName':filename}
+                result = {**_format_import(row),'reused':reused,'submittedFileName':filename}
+                if preview_id:
+                    db.execute('INSERT INTO import_preview_activations VALUES(?,?,?,?,?)',
+                        (preview_id,import_id,user['id'],json.dumps(result,ensure_ascii=False),datetime.now(timezone.utc).isoformat()))
+                return result
     finally:
         _import_lock.release()
 
 
 @app.post("/api/imports/{import_id}/activate")
-def activate_import(import_id: str, user: dict = Depends(require_permission("import"))):
+def activate_import(import_id: str, payload: dict | None = Body(None), user: dict = Depends(require_permission("import"))):
+    if not _import_lock.acquire(blocking=False):
+        _error(409,'IMPORT_IN_PROGRESS','Дождитесь завершения обработки книги')
+    try:
+        return _activate_completed_import(import_id,payload,user)
+    finally:
+        _import_lock.release()
+
+
+def _activate_completed_import(import_id,payload,user):
     with connect() as db:
         _begin_event_write(db)
+        if payload is not None and 'expectedActiveImportId' in payload and payload['expectedActiveImportId'] != _current_import_id(db):
+            _error(409,'ACTIVE_IMPORT_CHANGED','Действующий набор изменился. Обновите историю импортов.')
         row = db.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
         if row is None:
             _error(404, "NOT_FOUND", "Импорт не найден")
@@ -451,6 +501,7 @@ def activate_import(import_id: str, user: dict = Depends(require_permission("imp
             )
         """)
         now = datetime.now(timezone.utc).isoformat()
+        _select_active_import(db,import_id)
         db.execute("""
             INSERT INTO active_import_pointer (singleton_id, import_id, activated_at)
             VALUES (1, ?, ?)
@@ -458,6 +509,103 @@ def activate_import(import_id: str, user: dict = Depends(require_permission("imp
         """, (import_id, now))
         _audit(db, user, "activate_import", "import", import_id, {"newActive": import_id})
         return {"importId": import_id, "status": "activated", "activatedAt": now}
+
+
+def _preview_exception(exc):
+    if isinstance(exc,import_preview.PreviewError):
+        _error(exc.status,exc.code,str(exc))
+    if isinstance(exc,(BadZipFile,InvalidFileException,EOFError)):
+        _error(400,'INVALID_WORKBOOK','Не удалось прочитать XLSX. Проверьте файл.')
+    if isinstance(exc,ValueError):
+        message = str(exc)
+        code = 'NO_USABLE_REGISTRY' if 'NO_USABLE_REGISTRY' in message else 'EMPTY_REGISTRY' if 'не содержит ни одной строки' in message or 'не содержит строки заголовков' in message else 'INVALID_REGISTRY_HEADERS' if 'не содержит обязательных столбцов' in message else 'INVALID_IMPORT'
+        _error(400,code,message)
+    raise exc
+
+
+async def _wait_preview(future):
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        raise
+    except Exception as exc:
+        _preview_exception(exc)
+
+
+def _run_preview_job(content,filename,reprocess,user):
+    try:
+        with connect() as db:
+            base = _current_import_id(db)
+            _select_active_import(db,base)
+        manifest = import_preview.create(database_module.DB_PATH,content,filename,reprocess,user['id'],base,_format_import)
+        return import_preview.public(manifest)
+    finally:
+        _import_lock.release()
+
+
+@app.post('/api/import-previews')
+async def preview_import(file: UploadFile = File(...), reprocess: bool = Query(False), user: dict = Depends(require_permission('import'))):
+    if not file.filename or not file.filename.lower().endswith('.xlsx'):
+        _error(400,'INVALID_FILE','Принимаются только .xlsx файлы')
+    content = await file.read()
+    if not content: _error(400,'EMPTY_FILE','Файл пуст')
+    if len(content)>200*1024*1024: _error(413,'FILE_TOO_LARGE','Файл превышает 200 МБ')
+    if not _import_lock.acquire(blocking=False):
+        _error(409,'IMPORT_IN_PROGRESS','Обработка книги уже выполняется')
+    try:
+        future = asyncio.get_running_loop().run_in_executor(_import_executor,lambda: _run_preview_job(content,file.filename,reprocess,user))
+    except BaseException:
+        _import_lock.release()
+        raise
+    return await _wait_preview(future)
+
+
+@app.get('/api/import-previews/{preview_id}')
+def get_import_preview(preview_id: str,user: dict = Depends(require_permission('import'))):
+    try: manifest = import_preview.load(database_module.DB_PATH,preview_id,user['id'])
+    except import_preview.PreviewError as exc: _preview_exception(exc)
+    with connect() as db:
+        receipt = db.execute('SELECT response_json FROM import_preview_activations WHERE preview_id=? AND user_id=?',(preview_id,user['id'])).fetchone()
+        current = _current_import_id(db)
+    result = import_preview.public(manifest)
+    if receipt: result.update(status='activated',result=json.loads(receipt[0]))
+    return {**result,'activeImportId':current}
+
+
+def _run_confirm_preview(preview_id,user):
+    handed_to_import = False
+    try:
+        with connect() as db:
+            receipt = db.execute('SELECT response_json,user_id FROM import_preview_activations WHERE preview_id=?',(preview_id,)).fetchone()
+            if receipt:
+                if receipt['user_id'] != user['id']: _error(404,'PREVIEW_NOT_FOUND','Предпросмотр не найден')
+                return json.loads(receipt['response_json'])
+        manifest = import_preview.load(database_module.DB_PATH,preview_id,user['id'])
+        with connect() as db:
+            if _current_import_id(db) != manifest['baseImportId']:
+                _error(409,'ACTIVE_IMPORT_CHANGED','После проверки выбран другой реестр. Проверьте книгу заново перед активацией.')
+            known_ids = {r[0] for r in db.execute("SELECT id FROM imports WHERE file_hash=? AND importer_ver=? AND status IN ('completed','partial')",(manifest['fileHash'],IMPORTER_VERSION))}
+        _, path = import_preview.paths(database_module.DB_PATH,preview_id)
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != manifest['fileHash']:
+            _error(409,'PREVIEW_FILE_CHANGED','Файл предпросмотра изменён. Загрузите книгу заново.')
+        handed_to_import = True
+        return _run_import_job(content,manifest['fileName'],False,manifest['reprocess'],known_ids,user,preview_id=preview_id)
+    finally:
+        if not handed_to_import: _import_lock.release()
+
+
+@app.post('/api/import-previews/{preview_id}/activate')
+async def confirm_import_preview(preview_id: str,user: dict = Depends(require_permission('import'))):
+    if not _import_lock.acquire(blocking=False):
+        _error(409,'IMPORT_IN_PROGRESS','Обработка книги уже выполняется')
+    try:
+        future = asyncio.get_running_loop().run_in_executor(_import_executor,lambda: _run_confirm_preview(preview_id,user))
+    except BaseException:
+        _import_lock.release()
+        raise
+    return await _wait_preview(future)
 
 
 @app.get("/api/imports/{import_id}")
@@ -521,13 +669,13 @@ def _cutoff(as_of):
 
 def _herd_items(db, iid, cutoff, search=None):
     """Shared computed rows for counts and filtering, before pagination."""
-    sql = "SELECT * FROM animal_snapshots WHERE import_id=?"
+    sql = "SELECT *, (SELECT imported_at FROM imports WHERE id=animal_snapshots.import_id) AS _registry_observed_at FROM animal_snapshots WHERE import_id=?"
     params = [iid]
     if search:
         pattern = f"%{search}%"
-        sql += """ AND (inventory_number LIKE ? OR inj LIKE ? OR
-            COALESCE((SELECT value FROM animal_field_corrections c WHERE c.animal_id=animal_snapshots.animal_id AND field='name'),name) LIKE ?
-            OR animal_id IN (SELECT animal_id FROM animal_identifiers WHERE id_type IN ('inj','inventory','name') AND value LIKE ?))"""
+        sql += """ AND (unicode_casefold(inventory_number) LIKE unicode_casefold(?) OR unicode_casefold(inj) LIKE unicode_casefold(?) OR
+            unicode_casefold(COALESCE((SELECT value FROM animal_field_corrections c WHERE c.animal_id=animal_snapshots.animal_id AND field='name'),name)) LIKE unicode_casefold(?)
+            OR animal_id IN (SELECT animal_id FROM animal_identifiers WHERE id_type IN ('inj','inventory','name') AND unicode_casefold(value) LIKE unicode_casefold(?)))"""
         params.extend([pattern] * 4)
     sql += " ORDER BY inventory_number, id"
     rows = db.execute(sql, params).fetchall()
@@ -853,10 +1001,12 @@ def animal_events(
     event_types: str | None = Query(None, description="Типы событий через запятую; нельзя сочетать с event_type"),
     newest_first: bool = Query(False),
     include_cancelled: bool = Query(False),
+    as_of: str | None = Query(None, description='Только события с известной датой не позже среза; без параметра — вся история'),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
 ):
+    cutoff = _cutoff(as_of) if as_of is not None else None
     if event_type is not None and event_types is not None:
         _error(422, "CONFLICTING_FILTERS", "Используйте event_type или event_types, но не оба параметра")
     selected_types = None
@@ -880,6 +1030,9 @@ def animal_events(
 
         if not include_cancelled:
             sql += " AND record_status='active'"
+        if cutoff is not None:
+            sql += " AND event_date IS NOT NULL AND event_date!='' AND event_date<=?"
+            params.append(cutoff)
         if event_type:
             sql += " AND type=?"
             params.append(event_type)
@@ -1232,6 +1385,8 @@ def list_problems(
     sheet: str | None = Query(None),
     status: str | None = Query(None, pattern="^(open|resolved)$"),
     reason: str | None = Query(None),
+    unassigned_treatments: bool = Query(False),
+    as_of: str | None = Query(None),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_read),
@@ -1243,6 +1398,12 @@ def list_problems(
 
         sql = "SELECT * FROM problems WHERE import_id=?"
         params: list = [iid]
+        cutoff = _cutoff(as_of)
+        if unassigned_treatments:
+            sql += """ AND source_row_id IN (SELECT source_row_id FROM events WHERE import_id=? AND type='treatment'
+                AND record_status='active' AND (resolution_status!='resolved' OR animal_id IS NULL)
+                AND (event_date<=? OR event_date IS NULL OR event_date=''))"""
+            params.extend([iid,cutoff])
         if code:
             sql += " AND code=?"
             params.append(code)
@@ -1272,11 +1433,15 @@ def list_problems(
         sql += " ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, id"
 
         rows, total = _paginate(sql, params, limit, offset, db)
+        related = db.execute("""SELECT COUNT(DISTINCT e.id) FROM events e JOIN (""" + sql + """) p ON p.source_row_id=e.source_row_id
+            WHERE e.import_id=? AND e.type='treatment' AND e.record_status='active'
+              AND (e.resolution_status!='resolved' OR e.animal_id IS NULL)""", params + [iid]).fetchone()[0] if unassigned_treatments else None
         return {
             "items": [_format_problem(r) for r in rows],
             "total": total,
             "limit": limit,
             "offset": offset,
+            'relatedTreatmentCount': related,
             "groups": [{"code": r["code"], "sheet": r["source_sheet"], "count": r["count"],
                         "referenceCount": r["reference_count"], "reason": r["reason"]} for r in groups],
         }

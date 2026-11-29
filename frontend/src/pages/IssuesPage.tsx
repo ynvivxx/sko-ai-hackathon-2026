@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery, useQueries, useQueryClient, useMutation } from '@tanstack/react-query'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   getProblems, resolveProblem, rebindEvent,
   getAnimals, getAnimal, getSourceRow,
@@ -248,16 +248,20 @@ function ResolvePanel({ problem, onClose, onDone }: {
 // ---- Main page ----
 export default function IssuesPage() {
   const { user } = useAuth()
-  const [codeFilter, setCodeFilter] = useState('')
-  const [sheetFilter, setSheetFilter] = useState('')
-  const [reasonFilter, setReasonFilter] = useState('')
+  const [params] = useSearchParams()
+  const unassignedTreatments = params.get('unassigned_treatments') === 'true'
+  const importId = params.get('import_id') || undefined
+  const asOf = params.get('as_of') || undefined
+  const [codeFilter, setCodeFilter] = useState(params.get('code') ?? '')
+  const [sheetFilter, setSheetFilter] = useState(params.get('sheet') ?? '')
+  const [reasonFilter, setReasonFilter] = useState(params.get('reason') ?? '')
   const [statusFilter, setStatusFilter] = useState<'open' | 'resolved' | ''>('open')
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<Problem | null>(null)
   const LIMIT = 50
 
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['problems', codeFilter, sheetFilter, statusFilter, reasonFilter, offset],
+    queryKey: ['problems', codeFilter, sheetFilter, statusFilter, reasonFilter, offset, importId, asOf, unassignedTreatments],
     queryFn: () => getProblems({
       code: codeFilter || undefined,
       codes: codeFilter ? undefined : ISSUE_CODES.join(','),
@@ -266,6 +270,9 @@ export default function IssuesPage() {
       status: statusFilter || undefined,
       limit: LIMIT,
       offset,
+      import_id: importId,
+      as_of: asOf,
+      unassigned_treatments: unassignedTreatments || undefined,
     }),
   })
 
@@ -279,6 +286,7 @@ export default function IssuesPage() {
 
   return (
     <div className="max-w-[1360px] space-y-4">
+      {unassignedTreatments && <div className="panel p-3"><h2>Сверка непривязанных лечений</h2><p>Показаны замечания только к активным лечениям без подтверждённого животного на выбранную дату. Замечаний у одной записи может быть несколько.</p>{data && <p>Записей лечения: {data.relatedTreatmentCount ?? 0} · замечаний по выбранным фильтрам: {data.total}</p>}<Link to="/issues" className="text-action">Все вопросы к данным</Link></div>}
       <div className="panel p-4 space-y-2">
         <h1 className="text-[18px] font-semibold">Проверка данных</h1>
         <p className="text-sm text-text-secondary">Здесь отдельно показаны связи, требующие подтверждения, и предупреждения о значениях. Исходные строки сохранены. Несколько записей могут относиться к одному номеру животного.</p>

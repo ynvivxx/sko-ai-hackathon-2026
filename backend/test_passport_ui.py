@@ -33,6 +33,13 @@ def fixture(path):
 
 
 class PassportUIRegression(unittest.TestCase):
+    def test_unicode_search_matches_cyrillic_case_and_preserves_display(self):
+        for search in ('Зорька','зорька','ЗОРЬКА'):
+            response=self.client.get('/api/animals',params={'search':search},headers=self.headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()['total'],1)
+            self.assertEqual(response.json()['items'][0]['name'],'Зорька')
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="bovid_passport_ui_")
         self.original_path = db.DB_PATH

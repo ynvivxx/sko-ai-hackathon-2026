@@ -63,6 +63,28 @@ def compute_animal_state(
         }
     base_group = base_snapshot.get("current_group") if base_snapshot else "Не указана"
     raw_status = base_snapshot.get("status") if base_snapshot else "Не указан"
+    # Registry status/group have no effective date in the case workbook. An
+    # ingestion timestamp is not a historical fact: do not project these values
+    # backwards before the day this snapshot was received.
+    observed_at = base_snapshot.get('_registry_observed_at') if base_snapshot else None
+    iid = (base_snapshot or {}).get('import_id') or import_id
+    if observed_at is None and iid:
+        imported = db.execute('SELECT imported_at FROM imports WHERE id=?',(iid,)).fetchone()
+        observed_at = imported['imported_at'] if imported else None
+    observed_day = None
+    if observed_at:
+        try:
+            observed = datetime.fromisoformat(observed_at)
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            observed_day = observed.astimezone(farm_timezone).date().isoformat()
+        except (ValueError, TypeError):
+            pass
+    registry_applicable = cutoff_date >= (observed_day or resolve_cutoff())
+    if not registry_applicable:
+        raw_status = 'Нет данных на эту дату'
+        if not (base_snapshot or {}).get('_group_corrected_at'):
+            base_group = 'Нет данных на эту дату'
     base_category = classify_status(raw_status)
 
     # 2. Query dated, confirmed events up to cutoff_date
@@ -146,6 +168,9 @@ def compute_animal_state(
     elif base_category == "active":
         computed_status = raw_status
         computed_category = "active"
+    elif last_movement:
+        computed_status = 'В стаде (по перемещению)'
+        computed_category = 'active'
     else:
         computed_status = raw_status or "Не указан"
         computed_category = "unknown"
@@ -199,4 +224,10 @@ def compute_animal_state(
         "undatedEventsCount": undated_count,
         "futureEventsCount": future_count,
         "contradictions": contradictions,
+        'registryStateApplicable': registry_applicable,
+        'registryImportedOn': observed_day,
+        'historicalNote': None if registry_applicable else (
+            'Статус и группа реестра не датированы и не перенесены в прошлое. '
+            'Состояние рассчитано по датированным перемещениям и выбытию; '
+            'при отсутствии основания показано «Нет данных на эту дату».'),
     }

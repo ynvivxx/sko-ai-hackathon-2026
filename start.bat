@@ -1,11 +1,11 @@
 @echo off
 REM start.bat — Production startup script for BoviD
 REM Usage:  start.bat                           (dev mode, default DB)
-REM         start.bat --prod                    (production mode, reads .env)
+REM         start.bat --with-build              (rebuild frontend before launch)
 REM
 REM Environment variables (set before running, or define in backend\.env):
 REM   BOVID_DB               Absolute path to SQLite file  (default: backend\bovid.db)
-REM   BOVID_SEED_USERS       1 = seed demo users (default), 0 = skip seeding
+REM   BOVID_SEED_USERS       Legacy fixed test accounts are disabled by default
 REM   BOVID_ALLOWED_ORIGINS  Comma-separated allowed CORS origins (default: *)
 
 setlocal enabledelayedexpansion
@@ -34,7 +34,8 @@ if errorlevel 1 (
 )
 
 REM Install dependencies (quiet)
-pip install -r requirements.txt --quiet
+python -m pip install -r requirements.txt --quiet
+if errorlevel 1 exit /b 1
 
 REM Build frontend if requested
 if "%1"=="--with-build" (
@@ -54,7 +55,11 @@ if "%BOVID_DB%"=="" (
 )
 
 echo [INFO] Database path: %BOVID_DB%
+REM Prepare missing role accounts or replace disabled public test passwords.
+REM Private passwords and all existing animal data are preserved.
+python manage_users.py --db "%BOVID_DB%" setup
+if errorlevel 1 exit /b 1
 echo [INFO] Starting BoviD API on http://127.0.0.1:8000
 
 REM Production: single worker, no auto-reload
-uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
+python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
