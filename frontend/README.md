@@ -1,6 +1,6 @@
 # BoviD frontend
 
-React, TypeScript, Vite, Tailwind, TanStack Query, React Router. Для жюри — корневой README и `python demo.py`: API и интерфейс с одного адреса.
+React, TypeScript, Vite, Tailwind, TanStack Query, React Router. Для жюри — корневой README и `start.bat`: API и интерфейс с одного адреса.
 
 ## Разработка
 

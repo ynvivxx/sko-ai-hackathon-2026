@@ -591,40 +591,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
             AND EXISTS (SELECT 1 FROM events e WHERE e.import_id=? AND e.source_sheet=manual_event_resolutions.source_sheet
                 AND e.source_row=manual_event_resolutions.source_row)""", (null_imports[0][0],null_imports[0][0]))
 
-    # 7. Seed default users if the users table is empty
-    # Set BOVID_SEED_USERS=0 to disable automatic demo user creation in production
-    # If BOVID_SEED_USERS=0 and demo users exist, optionally wipe them or leave manual users
-    seed_users = os.environ.get("BOVID_SEED_USERS", "0").strip().lower() in ('1','true','yes')
+    # Published hackathon accounts; explicit 0 allows isolated tests/private installs.
+    seed_users = os.environ.get("BOVID_SEED_USERS", "1").strip().lower() in ('1','true','yes')
     if seed_users:
-        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            import uuid as _uuid
-            from passwords import hash_password
-            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
-
-            def _hash(pw: str) -> str:
-                return hash_password(pw)
-
-            defaults = [
-                (_uuid.uuid4().hex, "operator",      _hash("operator123"),      "operator",      now),
-                (_uuid.uuid4().hex, "zootechnician", _hash("zootech123"),       "zootechnician", now),
-                (_uuid.uuid4().hex, "veterinarian",  _hash("vet123"),           "veterinarian",  now),
-                (_uuid.uuid4().hex, "manager",        _hash("manager123"),       "manager",       now),
-            ]
-            conn.executemany(
-                "INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)",
-                defaults,
-            )
-    else:
-        # Revoke unsafe demo sessions without deleting users/audit ownership.
-        # Login also rejects these public credentials until a CLI password change.
-        from passwords import verify_password
-        demo_logins = ("operator", "zootechnician", "veterinarian", "manager")
-        for u in demo_logins:
-            row = conn.execute("SELECT id, password_hash FROM users WHERE username=?", (u,)).fetchone()
-            if row:
-                uid, pw_hash = row[0], row[1]
-                default_pw = {"operator": "operator123", "zootechnician": "zootech123",
-                              "veterinarian": "vet123", "manager": "manager123"}[u]
-                if verify_password(pw_hash,default_pw):
-                    # Preserve users and operation receipts; revoke access only.
-                    conn.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))
+        import uuid
+        from datetime import datetime, timezone
+        from accounts import ROLE_ACCOUNTS
+        from passwords import hash_password
+        for username, password in ROLE_ACCOUNTS.items():
+            if not conn.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
+                conn.execute('INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)',
+                             (uuid.uuid4().hex,username,hash_password(password),username,datetime.now(timezone.utc).isoformat()))

@@ -330,10 +330,6 @@ def login(payload: dict = Body(...)):
         ).fetchone()
         if user is None or not verify_password(user['password_hash'],password):
             _error(401, "INVALID_CREDENTIALS", "Неверный логин или пароль")
-        defaults = {'operator':'operator123','zootechnician':'zootech123','veterinarian':'vet123','manager':'manager123'}
-        seed_enabled = os.environ.get('BOVID_SEED_USERS','0').strip().lower() in ('1','true','yes')
-        if not seed_enabled and defaults.get(username) == password:
-            _error(403,'UNSAFE_DEMO_CREDENTIALS','Старый общий пароль отключён. Администратор может запустить start.bat: новые данные входа сохраняются в частный файл рядом с базой; путь указан в терминале.')
         _begin_event_write(db)
         current = db.execute('SELECT password_hash FROM users WHERE id=?',(user['id'],)).fetchone()
         if not current or current['password_hash'] != user['password_hash']:

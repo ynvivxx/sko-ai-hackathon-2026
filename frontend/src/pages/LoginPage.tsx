@@ -38,7 +38,7 @@ export default function LoginPage() {
         <div className="metric-icon green"><LockKeyhole size={21} aria-hidden="true" /></div>
         <h1>Вход в BoviID</h1>
         <p>Войдите, чтобы открыть реестр и паспорта животных.</p>
-        <p className="text-sm text-slate-600">Учётную запись выдаёт администратор. При локальном запуске данные входа указаны в терминале сервера: start.bat сохраняет их в частный файл рядом с базой, demo.py выводит при запуске.</p>
+        <p className="text-sm text-slate-600">Данные входа для четырёх ролей указаны в README проекта, раздел «Доступ для жюри».</p>
         <form onSubmit={submit}>
           <label><span className="label">Логин</span><input className="input" value={username} onChange={event => setUsername(event.target.value)} autoComplete="username" required /></label>
           <label><span className="label">Пароль</span><input className="input" type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" required /></label>
