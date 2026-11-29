@@ -64,3 +64,14 @@ test('events show recorded results and never create facts from empty fields', ()
   assert.deepEqual(eventFacts(insemination), [['Бык', '007'], ['Результат проверки', 'Сомнительно']])
   assert.deepEqual(eventFacts(movement), [['Из группы', 'А'], ['В группу', 'Б'], ['Основание', 'Перевод']])
 })
+
+test('ultrasound dates have one display format and preserve the recorded calendar day', () => {
+  const excel = { type: 'insemination', data: { 'Дата УЗИ': '2024-02-22 00:00:00' } }
+  const manual = { type: 'insemination', data: { pregnancy_check_date: '2024-02-22' } }
+  assert.deepEqual(eventFacts(excel), [['Дата УЗИ', '22.02.2024']])
+  assert.deepEqual(eventFacts(manual), [['Дата УЗИ', '22.02.2024']])
+  excel.data['Дата УЗИ'] = '2024-02-22T00:00:00+05:00'
+  assert.deepEqual(eventFacts(excel), [['Дата УЗИ', '22.02.2024']])
+  excel.data['Дата УЗИ'] = '2024-02-30 00:00:00'
+  assert.deepEqual(eventFacts(excel), [['Дата УЗИ', '2024-02-30 00:00:00']])
+})

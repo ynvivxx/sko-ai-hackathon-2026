@@ -36,7 +36,8 @@ function issueLabel(code: string, reason?: unknown) {
 }
 
 function isBoundByInj(problem: Problem) {
-  return problem.code === 'SHARED_INVENTORY_NUMBER' && !!problem.animalId && problem.source.sheet !== 'Реестр'
+  return problem.code === 'SHARED_INVENTORY_NUMBER' && !!problem.animalId && !problem.resolvedAt
+    && problem.source.sheet !== 'Реестр' && typeof problem.details?.inj === 'string' && !!problem.details.inj
 }
 
 function canResolve(role: string | undefined, problem: Problem) {
@@ -233,7 +234,7 @@ function IssuesList({ unassignedTreatments, animalId, importId, asOf, initialCod
             <td>{bound ? <span className="badge-neutral">Связь по ИНЖ</span> : problem.resolvedAt ? <span className="badge-ok">Решено</span> : <span className="badge-warn">Открыто</span>}</td>
             <td><div className="issue-actions">
               <button type="button" className="text-action" onClick={() => { setSaved(false); setSelected(problem) }}>{editable ? (problem.resolvedAt ? 'Изменить привязку' : 'Разобрать') : 'Подробнее'}</button>
-              {link && (problem.source.sheet === 'Реестр' || bound) && <Link className="text-action" to={link}>Паспорт</Link>}
+              {link && (problem.source.sheet === 'Реестр' || bound || problem.resolvedAt) && <Link className="text-action" to={link}>Паспорт</Link>}
             </div></td>
           </tr>
         })}</tbody>

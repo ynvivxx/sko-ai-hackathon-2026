@@ -1150,7 +1150,7 @@ def create_event(
             date_iso, _, date_status = _validate_manual_date(raw_date)
             if date_status == "invalid":
                 _error(422, "INVALID_DATE",
-                       f"Р”Р°С‚Р° В«{raw_date}В» РЅРµ СЂР°СЃРїРѕР·РЅР°РЅР°. РСЃРїРѕР»СЊР·СѓР№С‚Рµ YYYY-MM-DD")
+                       f"Дата «{raw_date}» не распознана. Используйте формат ГГГГ-ММ-ДД.")
         else:
             date_iso = None
 

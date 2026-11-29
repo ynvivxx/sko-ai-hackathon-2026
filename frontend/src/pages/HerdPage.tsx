@@ -17,7 +17,8 @@ export default function HerdPage() {
   const [allGroups, setAllGroups] = useState(false)
   const navigate = useNavigate()
   const asOf = params.get('as_of') || undefined
-  const query = useQuery({ queryKey: ['herd', asOf], queryFn: () => getHerdSummary({ as_of: asOf }) })
+  const importId = params.get('import_id') || undefined
+  const query = useQuery({ queryKey: ['herd', asOf, importId], queryFn: () => getHerdSummary({ as_of: asOf, import_id: importId }) })
   const summary = query.data
   const counts = summary?.animals
 
@@ -41,7 +42,12 @@ export default function HerdPage() {
   return <div className="dashboard">
     <div className="page-heading">
       <h1>Обзор стада</h1>
-      <label className="date-control"><CalendarDays size={18} aria-hidden="true" /><span>Дата среза</span><DateInput aria-label="Дата среза" className="" value={asOf ?? summary?.asOfDate ?? ''} onValueChange={date => setParams(date ? { as_of: date } : {})} /></label>
+      <label className="date-control"><CalendarDays size={18} aria-hidden="true" /><span>Дата среза</span><DateInput aria-label="Дата среза" className="" value={asOf ?? summary?.asOfDate ?? ''} onValueChange={date => {
+        const next = new URLSearchParams(params)
+        if (date) next.set('as_of', date)
+        else next.delete('as_of')
+        setParams(next)
+      }} /></label>
     </div>
 
     <section className="herd-hero" aria-labelledby="passport-search-heading">

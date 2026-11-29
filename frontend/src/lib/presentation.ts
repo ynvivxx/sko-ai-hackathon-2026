@@ -28,7 +28,15 @@ export function dateLabel(value: string | null | undefined): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('ru-RU')
 }
 
-type EventField = readonly [label: string, keys: readonly string[], unit?: string]
+function recordedDateLabel(value: string) {
+  const calendarDate = /^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(value.trim())?.[1]
+  if (!calendarDate) return value
+  const date = new Date(calendarDate + 'T00:00:00Z')
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== calendarDate) return value
+  return dateLabel(calendarDate)
+}
+
+type EventField = readonly [label: string, keys: readonly string[], unit?: string, format?: (value: string) => string]
 type NumericIssue = { field: string; rawValue: unknown; message?: string }
 
 const milkFields = [
@@ -63,7 +71,7 @@ const eventFields: Record<string, readonly EventField[]> = {
   insemination: [
     ['Бык', ['bull', 'Бык']],
     ['Техник', ['technician', 'Техник']],
-    ['Дата УЗИ', ['Дата УЗИ']],
+    ['Дата УЗИ', ['pregnancy_check_date', 'Дата УЗИ'], undefined, recordedDateLabel],
     ['Результат проверки', ['pregnancy_result', 'Результат УЗИ']],
   ],
   calving: [
@@ -121,10 +129,11 @@ export function milkValues(event: EventItem) {
 }
 
 export function eventFacts(event: EventItem, includeMissing = false): Array<[string, string]> {
-  return (eventFields[event.type] ?? []).flatMap(([label, keys, unit]) => {
+  return (eventFields[event.type] ?? []).flatMap(([label, keys, unit, format]) => {
     const { issue, value } = fieldValue(event, keys)
     if (issue) return [[label, 'Требует проверки']]
     if (value === undefined) return includeMissing ? [[label, NOT_SPECIFIED]] : []
-    return [[label, (typeof value === 'number' ? String(value).replace('.', ',') : String(value)) + (unit ? ' ' + unit : '')]]
+    const text = typeof value === 'number' ? String(value).replace('.', ',') : String(value)
+    return [[label, (format ? format(text) : text) + (unit ? ' ' + unit : '')]]
   })
 }

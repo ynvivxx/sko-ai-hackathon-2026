@@ -32,7 +32,6 @@ export default function EventsPage() {
   const [sourceRowId, setSourceRowId] = useState<string | null>(null)
   const operation = useRef<EventOperation | null>(null)
   const submitting = useRef(false)
-  const eventForm = useRef<HTMLFormElement>(null)
   const [formEpoch, setFormEpoch] = useState(0)
   const passportQuery = useQuery({ queryKey: ['animal', animalId], queryFn: () => getAnimal(animalId!), enabled: !!animalId })
   const passport = passportQuery.data
@@ -41,7 +40,7 @@ export default function EventsPage() {
   const selected: AnimalListItem | null = passport ? { id: passport.id, inventoryNumber: passport.identity.inventoryNumber, inj: passport.identity.inj, name: passport.identity.name, sex: passport.identity.sex, statusCategory: passport.computedState.statusCategory as AnimalListItem['statusCategory'], status: passport.computedState.status, currentGroup: passport.computedState.currentGroup, missing: passport.completeness.missing } : null
   const history = useQuery({ queryKey: ['animal-events', animalId, 'recent'], queryFn: () => getAnimalEvents(animalId!, { limit: 50, newest_first: true }), enabled: !!animalId })
   const mutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (form: FormData) => {
       if (!animalId) throw new Error('Выберите животное')
       if (!date || date > today()) throw new Error('Укажите дату события не в будущем')
       const data: Record<string, unknown> = {}
@@ -51,10 +50,7 @@ export default function EventsPage() {
         if (field.required && !value) throw new Error(`Заполните поле «${field.label}»`)
         if (value) data[field.key] = field.type === 'number' ? Number(value) : value
       }
-      if (activeType === 'treatment') {
-        if (!eventForm.current) throw new Error('Форма лечения недоступна')
-        Object.assign(data, readMilkFacts(new FormData(eventForm.current), false))
-      }
+      if (activeType === 'treatment') Object.assign(data, readMilkFacts(form, false))
       const payload = { animalId, type: activeType, date, ...data }
       operation.current = pendingEventOperation(sessionStorage, user!.id, operation.current, payload)
       return createEvent(payload, operation.current.key)
@@ -71,7 +67,15 @@ export default function EventsPage() {
         {passportQuery.error && <RequestFeedback message="Не удалось открыть паспорт." error={passportQuery.error} onRetry={() => void passportQuery.refetch()} />}
         {selected && <Link className="text-action" to={`/animals?animalId=${selected.id}`}>Открыть паспорт</Link>}
         {canCreate && !allowed.length && selected && <p className="text-sm text-text-secondary">{sexCategory(selected.sex) === 'male' && user?.role === 'operator' ? 'Контрольная дойка неприменима к самцу.' : 'Для этого животного нет доступных типов событий.'}</p>}
-        {allowed.length > 0 && <form ref={eventForm} className="space-y-4" onSubmit={event => { event.preventDefault(); setMessage(''); if (!submitting.current) { submitting.current = true; mutation.mutate() } }}>
+        {allowed.length > 0 && <form className="space-y-4" onSubmit={event => {
+          event.preventDefault()
+          if (submitting.current) return
+          // Capture named fields before the pending state disables the fieldset.
+          const form = new FormData(event.currentTarget)
+          submitting.current = true
+          setMessage('')
+          mutation.mutate(form)
+        }}>
           {allowed.length > 1 && <label className="block"><span className="label">Событие</span><select className="select" value={activeType} onChange={e => { setType(e.target.value); setValues({}); setMessage(''); mutation.reset() }}>{allowed.map(key => <option key={key} value={key}>{EVENT_LABELS[key]}</option>)}</select></label>}
           <label className="block"><span className="label">Дата события *</span><DateInput required value={date} max={today()} onValueChange={setDate} aria-label="Дата события" /></label>
           {(EVENT_FIELDS[activeType] ?? []).filter(field => activeType !== 'treatment' || field.key !== 'milk_withhold_days').map(field => <label className="block" key={field.key}><span className="label">{field.label}{field.required ? ' *' : ''}</span>{field.type === 'date' ? <DateInput required={field.required} value={values[field.key] ?? ''} aria-label={field.label} onValueChange={value => setValues(v => ({ ...v, [field.key]: value }))} /> : <input className="input" required={field.required} type={field.type ?? 'text'} min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? eventFieldStep(field.key) : undefined} value={values[field.key] ?? ''} placeholder={field.key === 'from_group' ? selected?.currentGroup ?? '' : ''} onChange={e => setValues(v => ({ ...v, [field.key]: e.target.value }))} />}</label>)}

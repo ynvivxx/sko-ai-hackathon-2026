@@ -84,6 +84,13 @@ class EventLifecycle(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['date'],'2022-02-10')
 
+    def test_invalid_manual_date_has_readable_api_message(self):
+        response = self.create(date='2022-02-30')
+        self.assertEqual(response.status_code, 422)
+        detail = response.json()['detail']
+        self.assertEqual(detail['error'], 'INVALID_DATE')
+        self.assertEqual(detail['message'], 'Дата «2022-02-30» не распознана. Используйте формат ГГГГ-ММ-ДД.')
+
     def test_manual_date_uses_farm_midnight(self):
         with patch('farm_time.datetime') as clock:
             clock.now.return_value=datetime(2022,1,1,18,59,59,tzinfo=timezone.utc)
