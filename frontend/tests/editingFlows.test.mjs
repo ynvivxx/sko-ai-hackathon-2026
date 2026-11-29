@@ -9,7 +9,7 @@ async function load(path) {
 }
 const {loginDestination}=await load('../src/lib/loginDestination.ts')
 const {mergeRecord,mergeEventEdit}=await load('../src/lib/mergeEdits.ts')
-const {milkDateInput,readMilkFacts}=await load('../src/lib/milkRestrictions.ts')
+const {milkDateInput,readMilkFacts,formatDateTyping}=await load('../src/lib/milkRestrictions.ts')
 
 test('login retains passport, tab, date, preview and fragment but rejects external destinations',()=>{
   const path='/animals?animalId=cow&tab=health&as_of=2026-11-28#history'
@@ -26,6 +26,24 @@ test('keyboard dates stay whole and serialize in ISO; invalid calendar days are 
   const form=new FormData()
   for(const [key,value] of Object.entries({last_administration_at_date:'29.11.2026',last_administration_at_time:'10:00',last_administration_at_offset:'+05:00'})) form.set(key,value)
   assert.equal(readMilkFacts(form,false).last_administration_at,'2026-11-29T10:00:00+05:00')
+})
+
+test('all date fields share automatic separators and retain calendar validation',()=>{
+  assert.deepEqual(['2','29','291','2911','29112','29112026'].map(formatDateTyping),
+    ['2','29','29.1','29.11','29.11.2','29.11.2026'])
+  for(const input of ['29112026','29.11.2026','2026-11-29']) {
+    assert.equal(formatDateTyping(input),'29.11.2026')
+    assert.equal(milkDateInput(input),'2026-11-29')
+  }
+  assert.equal(formatDateTyping(''),'')
+  assert.equal(formatDateTyping('29.11.202'),'29.11.202')
+  assert.equal(milkDateInput('29022024'),'2024-02-29')
+  for(const input of ['29022026','31112026','00122026']) assert.throws(()=>milkDateInput(formatDateTyping(input)))
+  const form=new FormData()
+  form.set('milk_restriction_until_date','04122026')
+  form.set('milk_restriction_until_time','12:30')
+  form.set('milk_restriction_until_offset','+05:00')
+  assert.equal(readMilkFacts(form,false).milk_restriction_until,'2026-12-04T12:30:00+05:00')
 })
 
 test('passport merge preserves unrelated corrections and detects competing changes including clearing',()=>{

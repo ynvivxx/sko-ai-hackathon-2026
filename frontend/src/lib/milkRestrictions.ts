@@ -65,7 +65,8 @@ export function milkTimeParts(value?: string | null) {
 }
 
 export function milkDateInput(value: string): string {
-  const raw = value.trim()
+  const trimmed = value.trim()
+  const raw = /^\d{8}$/.test(trimmed) ? trimmed.slice(0,2) + '.' + trimmed.slice(2,4) + '.' + trimmed.slice(4) : trimmed
   const local = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(raw)
   const iso = local ? `${local[3]}-${local[2]}-${local[1]}` : raw
   if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) throw new Error('Укажите дату целиком: ДД.ММ.ГГГГ.')
@@ -76,6 +77,12 @@ export function milkDateInput(value: string): string {
 
 export function milkDateDisplay(iso: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso.slice(8,10) + '.' + iso.slice(5,7) + '.' + iso.slice(0,4) : iso
+}
+
+export function formatDateTyping(value: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return milkDateDisplay(value)
+  const digits = value.replace(/\D/g, '').slice(0,8)
+  return [digits.slice(0,2), digits.slice(2,4), digits.slice(4,8)].filter(Boolean).join('.')
 }
 
 export function readMilkFacts(form: FormData, requireConfirmation: boolean): MilkFacts {

@@ -1,3 +1,4 @@
+import DateInput from '../components/DateInput'
 import { useQuery } from '@tanstack/react-query'
 import { BookOpen, CalendarDays, CircleCheck, ClipboardList, FileWarning, Layers3, Search, ShieldAlert, Truck } from 'lucide-react'
 import { useState } from 'react'
@@ -39,7 +40,7 @@ export default function HerdPage() {
   return <div className="dashboard">
     <div className="page-heading">
       <div><h1>Обзор стада</h1><p>{summary?.dataAsOf ? 'Реестр загружен ' + importedAt.format(new Date(summary.dataAsOf)) : 'Состояние стада и история животных'}</p></div>
-      <label className="date-control"><CalendarDays size={18} aria-hidden="true" /><span>Дата среза</span><input aria-label="Дата среза" type="date" value={asOf ?? summary?.asOfDate ?? ''} onChange={event => setParams(event.target.value ? { as_of: event.target.value } : {})} /></label>
+      <label className="date-control"><CalendarDays size={18} aria-hidden="true" /><span>Дата среза</span><DateInput aria-label="Дата среза" className="" value={asOf ?? summary?.asOfDate ?? ''} onValueChange={date => setParams(date ? { as_of: date } : {})} /></label>
     </div>
 
     <section className="herd-hero" aria-labelledby="passport-search-heading">

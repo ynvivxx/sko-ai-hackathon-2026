@@ -1,3 +1,4 @@
+import DateInput from './DateInput'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
@@ -162,11 +163,11 @@ function ManualEventForm({ action, animal, role, milkConfirmation, onBusy, onSav
     <fieldset key={`${event.version}-${milkFormKey}`} className="manual-event-fields" disabled={busy || changedElsewhere || milkCollisions.length > 0 || eventCollisions.length > 0 || !canSubmit}>
       {!milkConfirmation && (correcting ? <>
         <div className="manual-event-animal"><p className="label">Животное</p><AnimalSelector selected={selected} onSelect={setChoice} /></div>
-        <label><span className="label">Дата события *</span><input className="input" type="date" name="event-date" defaultValue={draftEvent.date ?? ''} required /></label>
+        <label><span className="label">Дата события *</span><DateInput name="event-date" defaultValue={draftEvent.date ?? ''} required aria-label="Дата события" /></label>
         {fields.map(field => <label key={field.key}>
           <span className="label">{field.label}{field.required ? ' *' : ''}</span>
-          <input className="input" type={field.type ?? 'text'} name={field.key} required={field.required} defaultValue={values[field.key] ?? ''}
-            min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? eventFieldStep(field.key) : undefined} />
+          {field.type === 'date' ? <DateInput name={field.key} defaultValue={values[field.key] ?? ''} required={field.required} aria-label={field.label} /> : <input className="input" type={field.type ?? 'text'} name={field.key} required={field.required} defaultValue={values[field.key] ?? ''}
+            min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? eventFieldStep(field.key) : undefined} />}
         </label>)}
       </> : <div className="manual-event-summary">
         <p className="event-form-warning">Запись сохранится в истории со статусом «Отменено». Она перестанет влиять на расчёты.</p>

@@ -411,3 +411,8 @@
 .data-notice--error { background:#fff1f0; border-color:#efc3bf; color:#8c3027; }
 .data-notice-actions { display:flex; flex-wrap:wrap; gap:.35rem .8rem; margin-top:.4rem; }
 .event-check .data-notice { margin:.4rem 0; }
+
+.date-input-control { position: relative; display: inline-flex; align-items: center; min-width: 0; width: 100%; }
+.date-input-control > input[type="text"] { width: 100%; padding-right: 2rem; }
+.date-input-calendar { position: absolute; right: .4rem; display: inline-flex; align-items: center; justify-content: center; padding: .25rem; color: var(--quiet); }
+.date-control .date-input-control { width: 10rem; }

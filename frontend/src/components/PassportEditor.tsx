@@ -1,3 +1,4 @@
+import DateInput from './DateInput'
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ApiError, correctFields, getAnimal, type AnimalPassport } from '../lib/api'
@@ -50,7 +51,7 @@ export default function PassportEditor({ passport, onClose }: { passport: Animal
     <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (!blocked) mutation.mutate() }}>
       {refreshed && <p role="status">Неизменённые поля обновлены с сервера. Ваш ввод и основание сохранены; спорные поля требуют выбора.</p>}
       {collisions.map(item=><div className="event-form-warning" key={item.key}><p>{FIELDS.find(([key])=>key===item.key)?.[1] ?? item.key}: изменено с обеих сторон.</p>{(['local','remote'] as const).map(origin=><button type="button" className="btn-secondary" key={origin} onClick={()=>{setFields(previous=>({...previous,[item.key]:item[origin]}));setCollisions(previous=>previous.filter(other=>other.key!==item.key))}}>{origin==='local' ? 'Оставить моё' : 'Принять с сервера'}: {item[origin] || 'Не указано'}</button>)}</div>)}
-      <fieldset disabled={blocked}><div className="grid grid-cols-1 xl:grid-cols-2 gap-3">{FIELDS.map(([key, label]) => <label className="block" key={key}><span className="label">{label}</span><input className="input" type={key === 'birth_date' ? 'date' : 'text'} value={fields[key]} onChange={e => setFields(f => ({ ...f, [key]: e.target.value }))} /></label>)}</div></fieldset>
+      <fieldset disabled={blocked}><div className="grid grid-cols-1 xl:grid-cols-2 gap-3">{FIELDS.map(([key, label]) => <label className="block" key={key}><span className="label">{label}</span>{key === 'birth_date' ? <DateInput value={fields[key]} aria-label={label} onValueChange={value => setFields(f => ({ ...f, [key]: value }))} /> : <input className="input" type="text" value={fields[key]} onChange={e => setFields(f => ({ ...f, [key]: e.target.value }))} />}</label>)}</div></fieldset>
       <label className="block"><span className="label">Основание исправления *</span><input className="input" required value={note} onChange={e => setNote(e.target.value)} placeholder="Например: сверено с журналом зоотехника" /></label>
       {mutation.error && <p role="alert" className="text-err-text">{mutation.error.message}</p>}
       {conflict && <button type="button" className="btn-secondary" disabled={reading} onClick={()=>void reread()}>{reading ? 'Читаем…' : 'Перечитать и сравнить поля'}</button>}
