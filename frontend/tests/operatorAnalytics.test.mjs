@@ -1,0 +1,109 @@
+import { readFile } from 'node:fs/promises'
+import { stripTypeScriptTypes } from 'node:module'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+const source = await readFile(new URL('../src/lib/operatorAnalytics.ts', import.meta.url), 'utf8')
+const { describeOperatorMilkHistory, loadOperatorLactation, operatorControlReturn } =
+  await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(source)).toString('base64'))
+const period = '2026-06-01'
+const asOf = '2026-11-30'
+
+function measurement(day, milkKg, scc, overrides = {}) {
+  const event = {
+    id: day, date: day, type: 'milk_test', recordStatus: 'active', resolutionStatus: 'resolved',
+    data: { scc },
+    ...overrides.event,
+  }
+  return { milkKg, metricStatus: 'valid', calculatedDim: (Date.parse(day) - Date.parse(period)) / 86400000, reason: null, ...overrides, event }
+}
+
+test('latest decline and SCC rise use dated history and exclude the latest point from the median', () => {
+  const recent = measurement('2026-11-28', 22, null, { event: {
+    data: { 'SCC (x1000/ml)': '420', normalizedNumbers: { 'SCC (x1000/ml)': 420 } },
+  } })
+  const items = [
+    measurement('2026-07-01', 24, 170), measurement('2026-08-01', 28, 170),
+    measurement('2026-09-01', 30, 190), measurement('2026-10-01', 28, 160), recent,
+  ]
+  const analysis = describeOperatorMilkHistory(items, period, asOf)
+  assert.deepEqual(analysis.chart.map(point => point.date), items.map(item => item.event.date))
+  assert.equal(analysis.milk.latest.value, 22)
+  assert.equal(analysis.milk.base.length, 4)
+  assert.equal(analysis.milk.median, 28)
+  assert.equal(analysis.milk.difference, -6)
+  assert.equal(analysis.scc.latest.value, 420)
+  assert.equal(analysis.scc.previous.value, 160)
+})
+
+test('explicit zero is preserved and a zero baseline does not produce a percentage', () => {
+  const items = ['2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01'].map(day => measurement(day, 0, 0))
+  const analysis = describeOperatorMilkHistory(items, period, asOf)
+  assert.equal(analysis.milk.latest.value, 0)
+  assert.equal(analysis.milk.median, 0)
+  assert.equal(analysis.milk.difference, 0)
+  assert.equal(analysis.milk.percent, null)
+  assert.equal(analysis.scc.latest.value, 0)
+})
+
+test('gaps and duplicate dates remain visible without leaking excluded records into comparisons', () => {
+  const items = [
+    measurement('2026-08-01', 18, 105),
+    measurement('2026-09-01', 21, 210),
+    measurement('2026-09-01', 22, 211, { event: { id: 'duplicate' } }),
+    measurement('2026-10-01', null, null, { metricStatus: 'invalid', event: {
+      data: { scc: 'ошибка', normalizedNumbers: { scc: null }, numericIssues: [{ field: 'scc' }] },
+    } }),
+    measurement('2026-10-28', 19, null),
+    measurement('2026-11-28', 40, 40, { event: { recordStatus: 'cancelled' } }),
+    measurement('2026-11-29', 90, 40, { event: { resolutionStatus: 'unresolved' } }),
+    measurement('2026-05-01', 90, 40),
+    measurement('2026-12-01', 90, 40),
+  ]
+  const analysis = describeOperatorMilkHistory(items, period, asOf)
+  assert.equal(analysis.milk.latest.date, '2026-10-28')
+  assert.equal(analysis.milk.median, null)
+  assert.equal(analysis.scc.latest.date, '2026-08-01')
+  assert.equal(analysis.chart[1].duplicate, true)
+  assert.deepEqual(analysis.chart[2].milk, { value: null, status: 'invalid' })
+  assert.deepEqual(analysis.chart[3].scc, { value: null, status: 'missing' })
+  assert.deepEqual(analysis.issues, { ambiguous: 0, duplicateDates: 1, invalidMilk: 1, invalidScc: 1 })
+})
+
+test('historical and unassigned views do not borrow values from a later date or a different period', () => {
+  const items = [
+    measurement('2026-08-01', 18, 100, { reason: 'DIM_MISMATCH' }),
+    measurement('2026-09-01', 23, 180),
+    measurement('2026-10-01', 19, 350),
+    measurement('2026-11-31', 10, 900),
+  ]
+  const prior = describeOperatorMilkHistory(items, period, '2026-09-30')
+  assert.deepEqual(prior.chart.map(point => point.date), ['2026-09-01'])
+  assert.equal(prior.issues.ambiguous, 2)
+  const unassigned = describeOperatorMilkHistory(items, 'unassigned', asOf)
+  assert.deepEqual(unassigned.chart, [])
+  assert.equal(unassigned.milk, null)
+})
+
+test('the lactation loader includes the next page and refuses changing or overlapping pages', async () => {
+  const items = [measurement('2026-11-01', 20, 340), measurement('2026-10-01', 28, 160)]
+  const offsets = []
+  const page = offset => ({
+    animalId: 'a', importId: 'current', asOfDate: asOf, selectedPeriodId: period,
+    offset, total: 2, items: [items[offset]],
+  })
+  const result = await loadOperatorLactation(async offset => { offsets.push(offset); return page(offset) })
+  assert.deepEqual(offsets, [0, 1])
+  assert.deepEqual(result.items, items)
+  await assert.rejects(loadOperatorLactation(async offset => offset ? { ...page(offset), items: [items[0]] } : page(offset)), /Повторите загрузку/)
+  await assert.rejects(loadOperatorLactation(async offset => offset ? { ...page(offset), importId: 'new' } : page(offset)), /Повторите загрузку/)
+})
+
+test('the return target restores the search, page, cutoff and selected animal on a fixed local path', () => {
+  assert.equal(operatorControlReturn(null), undefined)
+  const destination = new URL(operatorControlReturn('view=registry&search=701&offset=30&as_of=2026-11-28&import_id=one&animalId=a&next=https://example.org'), 'https://test.local')
+  assert.equal(destination.pathname, '/operator/analytics')
+  assert.deepEqual(Object.fromEntries(destination.searchParams), {
+    view: 'registry', search: '701', offset: '30', as_of: '2026-11-28', import_id: 'one', animalId: 'a',
+  })
+})

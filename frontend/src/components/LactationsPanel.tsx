@@ -7,6 +7,8 @@ import { useAuth } from '../contexts/AuthContext'
 import RequestFeedback from './RequestFeedback'
 import { EventsTable } from './PassportEventSection'
 import ManualEventDialog, { type ManualEventAction } from './ManualEventDialog'
+import OperatorMilkHistory from './OperatorMilkHistory'
+import { operatorControlReturn } from '../lib/operatorAnalytics'
 
 const PAGE_SIZE=30
 const number=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2})
@@ -49,6 +51,9 @@ export default function LactationsPanel({animal,importId,asOf,onSource}:{animal:
           </dl>
         </>}
       </div>
+      {user?.role === 'operator' && <OperatorMilkHistory animalId={data.animalId} asOf={data.asOfDate}
+        importId={data.importId} period={data.selectedPeriodId} back={operatorControlReturn(params.get('control'))}
+        onSource={onSource} onHistory={event => setAction({ kind: 'history', event })} />}
       <details className="passport-detail disclosure">
         <summary>О периоде, расчёте и источниках</summary>
         <p>Контрольных доек: {data.testCount} · распределено: {data.assignedCount} · требуют проверки: {data.unassignedCount}.</p>
@@ -65,7 +70,9 @@ export default function LactationsPanel({animal,importId,asOf,onSource}:{animal:
         {data.selectedPeriodId === 'unassigned' && Object.entries(data.unassignedReasons).map(([reason, count]) => <p key={reason}>{reasons[reason] ?? 'Требуется сверка'} · {count}</p>)}
       </details>
       {notice&&<p className="manual-event-notice" role="status">{notice}</p>}
-      {data.items.length>0?<EventsTable items={data.items.map(item=>item.event)} milk label="Дойки выбранной лактации" onSource={onSource} role={user?.role} onAction={setAction}/>:<p className="section-note">На этой странице контрольных доек нет.</p>}
+      <div id="milk-test-history">
+        {data.items.length>0?<EventsTable items={data.items.map(item=>item.event)} milk label="Дойки выбранной лактации" onSource={onSource} role={user?.role} onAction={setAction}/>:<p className="section-note">На этой странице контрольных доек нет.</p>}
+      </div>
       {(offset>0||data.total>PAGE_SIZE)&&<div className="pager"><span>{data.items.length?`${offset+1}–${offset+data.items.length} из ${data.total}`:`Всего: ${data.total}`}</span><div><button className="btn-secondary" disabled={!offset} onClick={()=>update(data.selectedPeriodId,Math.max(0,offset-PAGE_SIZE))}>Назад</button><button className="btn-secondary" disabled={offset+PAGE_SIZE>=data.total} onClick={()=>update(data.selectedPeriodId,offset+PAGE_SIZE)}>Далее</button></div></div>}
     </>}
     {action&&<ManualEventDialog key={action.kind+':'+action.event.id} action={action} animal={animal} role={user?.role} onClose={()=>setAction(null)} onSaved={message=>{setAction(null);setNotice(message)}}/>}

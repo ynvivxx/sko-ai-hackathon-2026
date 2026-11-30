@@ -439,6 +439,7 @@ export interface MilkRestrictionRow extends MilkRestriction {
   inventoryNumber: string | null;
   inj: string | null;
   name: string | null;
+  currentGroup: string | null;
 }
 
 export interface MilkRestrictionList {

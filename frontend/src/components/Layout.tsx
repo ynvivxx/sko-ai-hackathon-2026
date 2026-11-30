@@ -3,9 +3,11 @@ import { useState } from 'react'
 import { NavLink, Link, useLocation } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { eventActionLabel, eventTypesForRole } from '../lib/roles'
+import { OPERATOR_ANALYTICS_PATH } from '../lib/operatorAnalytics'
 
 const navigation = [
   { to: '/', label: 'Обзор стада', icon: LayoutDashboard },
+  { to: OPERATOR_ANALYTICS_PATH, label: 'На контроле', icon: Activity },
   { to: '/animals', label: 'Паспорта', icon: BookOpen },
   { to: '/milk-restrictions', label: 'Ограничения по молоку', icon: Droplets },
   { to: '/events', label: 'События', icon: Activity },
@@ -31,6 +33,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth()
   const { pathname, search } = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
+  const visibleNavigation = navigation.filter(item => item.to !== OPERATOR_ANALYTICS_PATH || user?.role === 'operator')
   const currentPage = navigation.find(item => item.to === pathname)
   const canAddEvent = eventTypesForRole(user?.role).length > 0
   const params = new URLSearchParams(search)
@@ -46,8 +49,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     <aside id="app-navigation" className={menuOpen ? 'app-sidebar is-open' : 'app-sidebar'}>
       <Link to={{ pathname: '/', search: registrySearch }} className="sidebar-brand" onClick={() => setMenuOpen(false)} aria-label="BoviID, обзор стада"><Brand /></Link>
       <nav aria-label="Основная навигация">
-        {navigation.map(({ to, label, icon: Icon }) => {
-          const keepsRegistryContext = to === '/' || to === '/animals' || to === '/issues'
+        {visibleNavigation.map(({ to, label, icon: Icon }) => {
+          const keepsRegistryContext = to === '/' || to === '/animals' || to === '/issues' || to === OPERATOR_ANALYTICS_PATH
           return <NavLink key={to} to={{ pathname: to, search: keepsRegistryContext ? registrySearch : '' }} end onClick={() => setMenuOpen(false)}>
             <Icon size={19} strokeWidth={1.8} aria-hidden="true" />{label}
           </NavLink>

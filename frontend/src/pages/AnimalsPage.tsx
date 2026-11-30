@@ -15,6 +15,7 @@ import LactationsPanel from '../components/LactationsPanel'
 import RegistryEmptyState from '../components/RegistryEmptyState'
 import RequestFeedback from '../components/RequestFeedback'
 import SourceRowPanel from '../components/SourceRowPanel'
+import { operatorControlReturn } from '../lib/operatorAnalytics'
 
 const PAGE_SIZE = 30
 const statusLabels: Record<string, string> = { active: 'В стаде', exited: 'Выбыло', unknown: 'Статус не определён' }
@@ -55,6 +56,7 @@ function PassportPanel({ animalId, asOf, importId, tab: requestedTab, eventOffse
   onEventOffset: (offset: number) => void
 }) {
   const { user } = useAuth()
+  const [params] = useSearchParams()
   const [editing, setEditing] = useState(false)
   const [saved, setSaved] = useState(false)
   const [currentDay] = useState(() => new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10))
@@ -76,6 +78,7 @@ function PassportPanel({ animalId, asOf, importId, tab: requestedTab, eventOffse
   const { identity, computedState: state } = passport
   const male = sexCategory(identity.sex) === 'male' && !identity.conflicts?.sex && !identity.conflicts?.['Пол']
   const tab = passportTab(requestedTab.key, male)
+  const controlBack = user?.role === 'operator' ? operatorControlReturn(params.get('control')) : undefined
   const animal = { id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }
   const canEdit = user?.role === 'zootechnician' && currentImport && (!asOf || asOf === currentDay)
   const canAddEvent = eventTypesForAnimal(user?.role, identity.sex).length > 0
@@ -112,6 +115,7 @@ function PassportPanel({ animalId, asOf, importId, tab: requestedTab, eventOffse
       <p className="identity-meta">Состояние на <time dateTime={state.asOfDate}>{dateLabel(state.asOfDate)}</time>
         {state.exitDetails && <> · Выбытие {dateLabel(state.exitDetails.date)}</>}
       </p>
+      {controlBack && tab.key !== 'milk' && <Link className="text-action" to={controlBack}>К контролю</Link>}
       {!male && <PassportMilkRestrictions animal={animal} importId={importId} asOf={asOf} showAll={tab.key === 'health'} currentImport={currentImport} onSource={setSourceRowId} />}
       {identityConflicts.length > 0 && <section className="passport-priority passport-priority--review">
         <h3 className="passport-priority-title"><TriangleAlert size={17} aria-hidden="true" />

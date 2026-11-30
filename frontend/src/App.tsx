@@ -8,6 +8,8 @@ import IssuesPage from './pages/IssuesPage'
 import EventsPage from './pages/EventsPage'
 import HerdPage from './pages/HerdPage'
 import MilkRestrictionsPage from './pages/MilkRestrictionsPage'
+import OperatorAnalyticsPage from './pages/OperatorAnalyticsPage'
+import { OPERATOR_ANALYTICS_PATH } from './lib/operatorAnalytics'
 
 function ProtectedRoutes() {
   const { user, checking } = useAuth()
@@ -27,6 +29,7 @@ function ProtectedRoutes() {
         <Route path="/imports" element={<ImportPage />} />
         <Route path="/animals" element={<AnimalsPage />} />
         <Route path="/milk-restrictions" element={<MilkRestrictionsPage />} />
+        <Route path={OPERATOR_ANALYTICS_PATH} element={user.role === 'operator' ? <OperatorAnalyticsPage /> : <Navigate to="/" replace />} />
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/events" element={<EventsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
