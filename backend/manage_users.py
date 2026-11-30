@@ -45,7 +45,7 @@ def cmd_setup(args):
                 conn.execute('INSERT INTO users (id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)',
                              (uuid.uuid4().hex,username,_hash(password),username,datetime.now(timezone.utc).isoformat()))
     print(f'[OK] Database: {db.DB_PATH.resolve()}')
-    print('[OK] Role accounts are ready. Login details: README.md / Access for jury.')
+    print('[OK] Role accounts are ready. Passwords are provided separately via the submission form.')
 
 
 def cmd_list(args):

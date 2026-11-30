@@ -9,11 +9,7 @@ Server-side session tokens stored in the DB.  The client passes
 The old X-Role header is NO longer accepted as authorization вЂ” it was
 removed to close the security hole where any client could claim any role.
 
-Default demo credentials (seeded in db.py init):
-  operator / operator123
-  zootechnician / zootech123
-  veterinarian  / vet123
-  manager       / manager123
+Role accounts are prepared on startup. Review access is supplied separately.
 """
 
 import hashlib

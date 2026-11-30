@@ -23,6 +23,6 @@ cd /d "%~dp0backend"
 python manage_users.py setup
 if errorlevel 1 exit /b 1
 echo [INFO] Open http://localhost:8000
-echo [INFO] Role logins and passwords: README.md
+echo [INFO] Role logins: README.md. Passwords are provided separately.
 echo [INFO] Other devices must use this server's IP address.
 python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
