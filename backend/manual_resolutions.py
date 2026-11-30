@@ -30,3 +30,27 @@ def save_resolution(db, ev, file_hash, payload_hash, raw_ref, target, user, note
             (decision_id,target_import_id,target_source_row_id,application_method,applied_at)
             VALUES(?,?,?,'direct_manual',?)""",(decision,ev['import_id'],ev['source_row_id'],now))
     return decision
+
+
+def resolution_history(db, problem):
+    # A transferred application identifies the row after a workbook change.
+    # Legacy rows may instead be traced to their original import or exact workbook.
+    return db.execute("""WITH RECURSIVE applied(id) AS (
+        SELECT decision_id FROM manual_event_resolution_applications
+        WHERE target_source_row_id=:source_row_id AND target_import_id=:import_id
+    ), history(id) AS (
+        SELECT id FROM applied
+        UNION
+        SELECT d.id FROM manual_event_resolutions d JOIN imports i ON i.id=:import_id
+        WHERE NOT EXISTS (SELECT 1 FROM applied)
+            AND d.source_sheet=:source_sheet AND d.source_row=:source_row
+            AND (d.source_import_id=i.id OR (d.source_import_id IS NULL AND d.file_hash=i.file_hash))
+        UNION
+        SELECT d.id FROM manual_event_resolutions d JOIN history h ON d.superseded_by=h.id
+    )
+    SELECT d.id, d.target_animal_id, d.resolved_by, d.resolved_at, d.resolution_note,
+           s.inventory_number, s.inj, s.name
+    FROM history h JOIN manual_event_resolutions d ON d.id=h.id
+    LEFT JOIN animal_snapshots s ON s.animal_id=d.target_animal_id
+        AND s.import_id=COALESCE(d.source_import_id,:import_id)
+    ORDER BY d.id DESC""", dict(problem)).fetchall()

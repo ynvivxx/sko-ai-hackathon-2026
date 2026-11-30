@@ -77,6 +77,56 @@ class ProductWorkflows(unittest.TestCase):
         for role in ('operator','veterinarian','manager'):
             self.assertEqual(self.client.patch(f'/api/animals/{self.animal}/fields',headers=self.roles[role],json={'fields':{'name':'X'},'note':'test','fieldVersion':version}).status_code,403)
 
+    def test_binding_history_follows_the_row_across_imports(self):
+        book = load_workbook(self.path)
+        moves = book['Перемещения']
+        moves['A2'] = 'неизвестно'
+        moves['B2'] = '7777'
+        book.save(self.path)
+        old_import = import_workbook(self.path)
+
+        def issue(import_id, code, row):
+            issues = self.client.get('/api/problems', headers=self.zoo, params={
+                'import_id': import_id, 'sheet': 'Перемещения', 'code': code,
+            }).json()['items']
+            return next(item['id'] for item in issues if item['source']['row'] == row)
+
+        def rebind(problem_id, animal_id, note):
+            response = self.client.post(f'/api/problems/{problem_id}/resolution', headers=self.zoo,
+                json={'animalId': animal_id, 'note': note})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        def history(problem_id):
+            response = self.client.get(f'/api/problems/{problem_id}/resolution-history', headers=self.roles['manager'])
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['items']
+
+        original = issue(old_import, 'UNRESOLVED_REFERENCE', 2)
+        self.assertEqual(history(original), [])
+        for animal_id, note in [(self.animal, 'К A'), (self.male, 'К B'), (self.animal, 'Возврат к A')]:
+            rebind(original, animal_id, note)
+        decisions = history(original)
+        self.assertEqual([d['resolutionNote'] for d in decisions], ['Возврат к A', 'К B', 'К A'])
+        self.assertEqual([d['animal']['inventoryNumber'] for d in decisions], ['1001', '2003', '1001'])
+        self.assertTrue(all(d['resolvedBy'] == 'zootechnician' and d['resolvedAt'] for d in decisions))
+        self.assertEqual(self.client.get(f'/api/problems/{original}/resolution-history').status_code, 401)
+
+        moves.insert_rows(2)
+        for column, value in enumerate(['2022-01-01', '8888', 'Другая группа', 'Группа 2'], 1):
+            moves.cell(row=2, column=column, value=value)
+        book.save(self.path)
+        book.close()
+        new_import = import_workbook(self.path)
+        unrelated = issue(new_import, 'UNRESOLVED_REFERENCE', 2)
+        self.assertEqual(history(unrelated), [])
+        rebind(unrelated, self.male, 'Для другой строки')
+        transferred = issue(new_import, 'INVALID_DATE', 3)
+        self.assertEqual(history(transferred), decisions)
+        rebind(transferred, self.male, 'Уточнение в новом импорте')
+        self.assertEqual(history(transferred)[1:], decisions)
+        self.assertEqual(history(original), decisions)
+        self.assertEqual([d['resolutionNote'] for d in history(unrelated)], ['Для другой строки'])
+
     def test_male_actions_blocked_without_losing_imported_history(self):
         for kind,fields in [('milk_test',{'milk_kg':20}),('calving',{}),('insemination',{'bull':'B1'})]:
             response=self.client.post('/api/events',headers=self.zoo,json={'animalId':self.male,'type':kind,'date':'2022-02-01',**fields})

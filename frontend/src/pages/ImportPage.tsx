@@ -4,6 +4,7 @@ import { previewImportFile, getImportPreview, confirmImportPreview, activateImpo
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import DataNotice from '../components/DataNotice'
+import RequestFeedback from '../components/RequestFeedback'
 import { oldImportGuidance } from '../lib/dataGuidance'
 
 function fmt(n: number | undefined | null) {
@@ -129,7 +130,7 @@ export default function ImportPage() {
   const [restoreId,setRestoreId] = useState('')
   const [elapsed, setElapsed] = useState(0)
   const [result, setResult] = useState<ImportSummary | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{ message: string; cause?: Error } | null>(null)
   const qc = useQueryClient()
 
   // On load: restore last import result from API
@@ -141,7 +142,7 @@ export default function ImportPage() {
 
   const savedResult = imports?.find(item => item.isActive) ?? null
   const previewQuery = useQuery({queryKey:['import-preview',previewId],queryFn:()=>getImportPreview(previewId),enabled:canImport && !!previewId})
-  const preview = previewQuery.data
+  const preview = canImport ? previewQuery.data : undefined
   const shownResult = preview?.status === 'ready' ? preview.summary : result ?? preview?.result ?? savedResult
   const stalePreview = !!preview && imports !== undefined && preview.baseImportId !== (savedResult?.id ?? null)
   useEffect(()=>setAccepted(false),[previewId])
@@ -157,11 +158,11 @@ export default function ImportPage() {
     if (busy.current) return
     setError(null)
     setNotice(null)
-    if (!canImport) { setError('Загружать книги может зоотехник.'); return }
-    if (!file) { setError('Сначала выберите XLSX-файл.'); return }
-    if (!file.name.toLowerCase().endsWith('.xlsx')) { setError('Выберите книгу Excel с расширением .xlsx.'); return }
-    if (!file.size) { setError('Выбранный файл пуст.'); return }
-    if (file.size > 200 * 1024 * 1024) { setError('Размер файла превышает 200 МБ.'); return }
+    if (!canImport) return
+    if (!file) { setError({ message: 'Сначала выберите XLSX-файл.' }); return }
+    if (!file.name.toLowerCase().endsWith('.xlsx')) { setError({ message: 'Выберите книгу Excel с расширением .xlsx.' }); return }
+    if (!file.size) { setError({ message: 'Выбранный файл пуст.' }); return }
+    if (file.size > 200 * 1024 * 1024) { setError({ message: 'Размер файла превышает 200 МБ.' }); return }
     busy.current = true
     setElapsed(0)
     setUploading(true)
@@ -172,13 +173,12 @@ export default function ImportPage() {
       setNotice('Книга проверена на копии базы. Действующий реестр ещё не изменён. Проверьте результат и подтвердите активацию ниже.')
       await qc.invalidateQueries()
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.status === 403 ? 'Недостаточно прав для импорта: нужна роль зоотехника.' : `${err.message} (HTTP ${err.status})`)
-      } else if (err instanceof NetworkError) {
-        setError('Нет соединения с API. Результат запроса неизвестен: проверьте историю импортов перед повторной отправкой.')
-      } else {
-        setError(err instanceof Error ? `Не удалось загрузить файл: ${err.message}` : 'Не удалось загрузить файл.')
-      }
+      setError({
+        message: err instanceof NetworkError
+          ? 'Результат загрузки неизвестен. Проверьте отчёт перед повторной отправкой.'
+          : 'Не удалось проверить книгу.',
+        cause: err instanceof ApiError || err instanceof NetworkError ? err : undefined,
+      })
     } finally {
       busy.current = false
       setUploading(false)
@@ -203,34 +203,37 @@ export default function ImportPage() {
       }
       await qc.invalidateQueries()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Не удалось изменить действующий набор.')
+      setError({
+        message: 'Не удалось изменить действующий реестр.',
+        cause: err instanceof ApiError || err instanceof NetworkError ? err : undefined,
+      })
       await refreshHistory()
     } finally {busy.current=false;setActivating(false);setAccepted(false)}
   }
 
   return (
     <div className="max-w-5xl space-y-5">
-      <section className="panel p-5 space-y-4">
+      {canImport && <section className="panel p-5 space-y-4">
         <div><h1>Загрузить новую книгу</h1><p className="text-text-secondary mt-1">Сначала проверяем книгу на копии базы. Действующий реестр изменится только после вашего подтверждения. При активации обработка выполняется повторно с учётом свежих записей сотрудников.</p></div>
-        {!canImport && <p className="text-warn-text bg-warn-bg border border-warn-border rounded p-3">Ваша роль позволяет просматривать результаты. Загрузку выполняет зоотехник.</p>}
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void handleUpload() }}>
           <label className="block"><span className="label">Новая книга Excel (.xlsx)</span><input
             ref={fileRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            disabled={uploading || activating || !canImport}
+            disabled={uploading || activating}
             className="file-picker block w-full text-sm border border-border-field rounded-lg p-4 file:mr-3 file:border-0 file:rounded-md file:bg-primary file:px-3 file:py-2 file:text-white"
             onChange={event => { setFile(event.target.files?.[0] ?? null); setError(null); setNotice(null) }}
           /></label>
           {file && <div className="flex flex-wrap items-center justify-between gap-2 bg-surface border border-border rounded p-3"><span className="break-all">Выбрано: <strong>{file.name}</strong> <span className="text-text-muted">({(file.size / 1024).toFixed(0)} КБ)</span></span><button type="button" className="btn-secondary" disabled={uploading} onClick={() => { setFile(null); setError(null); setNotice('Выбор файла очищен. Данные в базе не удалялись.'); if (fileRef.current) fileRef.current.value = '' }}>Очистить выбор</button></div>}
-          <label className="flex items-start gap-2"><input type="checkbox" checked={reprocess} disabled={uploading || !canImport} onChange={event => setReprocess(event.target.checked)} className="mt-1" /><span>Повторно обработать, даже если содержимое файла уже загружено<span className="block text-xs text-text-muted">Создаст новый результат обработки. Исходники и ручные записи сохраняются.</span></span></label>
-          <div className="flex flex-wrap gap-3 items-center"><button type="submit" className="btn-primary" disabled={!file || uploading || !canImport}>{uploading ? `Обработка… ${elapsed} с` : 'Загрузить'}</button>{!file && <span className="text-xs text-text-muted">Для загрузки сначала выберите файл.</span>}</div>
+          <label className="flex items-start gap-2"><input type="checkbox" checked={reprocess} disabled={uploading} onChange={event => setReprocess(event.target.checked)} className="mt-1" /><span>Повторно обработать, даже если содержимое файла уже загружено<span className="block text-xs text-text-muted">Создаст новый результат обработки. Исходники и ручные записи сохраняются.</span></span></label>
+          <div className="flex flex-wrap gap-3 items-center"><button type="submit" className="btn-primary" disabled={!file || uploading}>{uploading ? `Обработка… ${elapsed} с` : 'Загрузить'}</button>{!file && <span className="text-xs text-text-muted">Для загрузки сначала выберите файл.</span>}</div>
         </form>
         {uploading && <div role="status" className="p-3 border border-border rounded bg-surface">Запрос отправлен. Сервер читает и проверяет книгу. Большой файл может обрабатываться несколько десятков секунд. Не отправляйте его повторно.</div>}
-        {error && <div role="alert" className="p-3 text-err-text bg-err-bg border border-err-border rounded whitespace-pre-wrap">{error}</div>}
+        {error && <div className="p-3 bg-err-bg border border-err-border rounded"><RequestFeedback message={error.message} error={error.cause} /></div>}
         {notice && <div role="status" className="p-3 text-ok-text bg-ok-bg border border-ok-border rounded">{notice}</div>}
         <details className="text-xs text-text-secondary"><summary className="cursor-pointer">Какую структуру принимает импорт</summary><p className="mt-2">Ожидаются листы: Реестр, Осеменения, Отёлы, Контрольные дойки, Ветжурнал, Ветмероприятия, Перемещения, Выбытие. Быки — справочник. Названия колонок должны соответствовать шаблону кейса. Произвольная таблица автоматически не преобразуется.</p></details>
-      </section>
+      </section>}
+      {!canImport && <header className="page-heading"><h1>Отчёт об импорте</h1></header>}
       {canImport && previewId && previewQuery.isPending && <p role="status">Восстанавливаем результат проверки…</p>}
-      {canImport && previewQuery.error && <p role="alert" className="text-err-text">Не удалось открыть проверку: {previewQuery.error.message}. Можно загрузить книгу заново.</p>}
+      {canImport && previewQuery.error && <RequestFeedback message="Не удалось открыть предварительную проверку." error={previewQuery.error} />}
       {preview?.status === 'ready' && <section className="panel p-4 space-y-3">
         <h2>Проверка перед активацией · {preview.fileName}</h2>
         <p>Карточек в действующем реестре: <strong>{fmt(preview.delta.before)}</strong> → в новой книге: <strong>{fmt(preview.delta.after)}</strong>.</p>
@@ -241,16 +244,19 @@ export default function ImportPage() {
         <button type="button" className="btn-primary" disabled={!accepted || stalePreview || activating || uploading} onClick={()=>void activate(false)}>{activating ? `Активируем · ${elapsed} с` : 'Подтвердить и активировать'}</button>
       </section>}
       <section>
-        <div className="flex justify-between gap-3 items-center"><div><h2 className="font-semibold">{preview?.status === 'ready' ? 'Результат предварительной проверки' : 'Данные, уже сохранённые в базе'}</h2><p className="text-xs text-text-secondary mt-1">{preview?.status === 'ready' ? 'Ниже показан результат обработки копии. Действующий реестр указан отдельно и ещё не заменён.' : 'Этот отчёт не означает, что файл выбран для новой загрузки. Очистка выбора не удаляет историю.'}</p></div><button className="btn-secondary" disabled={uploading} onClick={() => refreshHistory()}>Обновить отчёт</button></div>
+        <div className="flex justify-between gap-3 items-center">
+          {canImport && <h2 className="font-semibold">{preview?.status === 'ready' ? 'Результат предварительной проверки' : 'Данные, уже сохранённые в базе'}</h2>}
+          <button className="btn-secondary ml-auto" disabled={uploading} onClick={() => refreshHistory()}>Обновить отчёт</button>
+        </div>
         {historyLoading && <p className="mt-3 text-text-muted">Загрузка истории…</p>}
-        {historyError && <p role="alert" className="mt-3 text-err-text">История не загрузилась: {historyError.message}</p>}
+        {historyError && <div className="mt-3"><RequestFeedback message="Не удалось загрузить отчёт." error={historyError} /></div>}
         {savedResult && <p className="mt-3">Действующий реестр: <strong>{savedResult.filename}</strong> · {fmt(savedResult.counts.normalizedAnimals)} карточек.</p>}
         {canImport && imports && imports.some(item=>item.status==='completed' && !item.isActive) && <div className="panel mt-3 p-3 flex flex-wrap gap-3 items-end">
           <label><span className="label">Вернуть предыдущий завершённый набор</span><select className="select" value={restoreId} onChange={event=>setRestoreId(event.target.value)} disabled={activating || uploading}>
             <option value="">Выберите импорт</option>{imports.filter(item=>item.status==='completed' && !item.isActive).map(item=><option key={item.id} value={item.id}>{item.filename} · {new Date(item.importedAt).toLocaleString('ru-RU')} · {fmt(item.counts.normalizedAnimals)} карточек</option>)}
           </select></label><button className="btn-secondary" disabled={!restoreId || activating || uploading} onClick={()=>void activate(true)}>Вернуть выбранный набор</button>
         </div>}
-        {shownResult ? <ImportResult imp={shownResult} /> : !historyLoading && !historyError && <div className="panel mt-3 p-4 text-text-muted">Успешных импортов пока нет. Загрузите первую книгу.</div>}
+        {shownResult ? <ImportResult imp={shownResult} /> : !historyLoading && !historyError && <div className="panel mt-3 p-4 text-text-muted">Успешных импортов пока нет.{canImport && ' Загрузите первую книгу.'}</div>}
       </section>
     </div>
   )

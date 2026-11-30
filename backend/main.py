@@ -51,7 +51,7 @@ from milk_restrictions import (
     reference_time, restriction_period, animal_restrictions, animal_restrictions_in_period,
     STATUSES as MILK_RESTRICTION_STATUSES,
 )
-from manual_resolutions import save_resolution
+from manual_resolutions import resolution_history, save_resolution
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
 from state import compute_animal_state
@@ -1445,6 +1445,27 @@ def list_problems(
             "groups": [{"code": r["code"], "sheet": r["source_sheet"], "count": r["count"],
                         "referenceCount": r["reference_count"], "reason": r["reason"]} for r in groups],
         }
+
+
+@app.get("/api/problems/{problem_id}/resolution-history")
+def problem_resolution_history(problem_id: str, user: dict = Depends(require_read)):
+    with connect() as db:
+        problem = db.execute(
+            "SELECT import_id,source_sheet,source_row,source_row_id FROM problems WHERE id=?",
+            (problem_id,),
+        ).fetchone()
+        if problem is None:
+            _error(404, "NOT_FOUND", "Проблема не найдена")
+        return {"items": [{
+            "id": row["id"],
+            "animal": {
+                "id": row["target_animal_id"], "inventoryNumber": row["inventory_number"],
+                "inj": row["inj"], "name": row["name"],
+            },
+            "resolvedBy": row["resolved_by"],
+            "resolvedAt": row["resolved_at"],
+            "resolutionNote": row["resolution_note"],
+        } for row in resolution_history(db, problem)]}
 
 
 @app.post("/api/events/{event_id}/rebind")

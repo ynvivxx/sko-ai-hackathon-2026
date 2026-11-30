@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { getAnimal, getAnimals, getProblems, getSourceRow, rebindEvent, resolveProblem, type AnimalListItem, type Problem } from '../lib/api'
+import { getAnimal, getAnimals, getProblemResolutionHistory, getProblems, getSourceRow, rebindEvent, resolveProblem, type AnimalListItem, type Problem } from '../lib/api'
 import { animalChoiceLabel, dateLabel, NOT_SPECIFIED } from '../lib/presentation'
 import { maleSexReviewTypes } from '../lib/passportSections'
 import RequestFeedback from '../components/RequestFeedback'
@@ -98,9 +98,16 @@ function IssuePanel({ problem, editable, onClose, onSaved }: {
   useEffect(() => { dialog.current?.showModal() }, [])
   const [target, setTarget] = useState<{ id: string; label: string } | null>(null)
   const [note, setNote] = useState('')
+  const [historyOpen, setHistoryOpen] = useState(false)
   const qc = useQueryClient()
   const sourceId = problem.source.sourceRowId
   const source = useQuery({ queryKey: ['source-row', String(sourceId)], queryFn: () => getSourceRow(String(sourceId)), enabled: sourceId != null })
+  const bindingHistory = BINDING_CODES.has(problem.code) && problem.source.sheet !== 'Реестр' && problem.source.row != null
+  const history = useQuery({
+    queryKey: ['problem-resolution-history', problem.id],
+    queryFn: () => getProblemResolutionHistory(problem.id),
+    enabled: bindingHistory && historyOpen,
+  })
   const mutation = useMutation({
     mutationFn: (animalId: string) => problem.eventId ? rebindEvent(problem.eventId, animalId, note) : resolveProblem(problem.id, animalId, note),
     onSuccess: async () => { await qc.invalidateQueries(); onSaved() },
@@ -134,9 +141,20 @@ function IssuePanel({ problem, editable, onClose, onSaved }: {
             <th scope="row">{field}</th><td>{value == null || value === '' ? NOT_SPECIFIED : String(value)}</td>
           </tr>)}</tbody></table>}
         </details>}
-        {problem.resolvedAt && <details className="disclosure"><summary>Решение</summary>
-          <p>{[dateLabel(problem.resolvedAt), problem.resolvedBy].filter(Boolean).join(' · ')}</p>
-          <p>{problem.resolutionNote || 'Основание не указано'}</p>
+        {(bindingHistory || problem.resolvedAt) && <details className="disclosure" onToggle={event => setHistoryOpen(event.currentTarget.open)}>
+          <summary>{bindingHistory ? 'История привязки' : 'Решение'}</summary>
+          {history.isLoading && <p role="status">Загружаем историю привязки…</p>}
+          {history.error && <RequestFeedback message="Не удалось загрузить историю привязки." error={history.error} onRetry={() => void history.refetch()} />}
+          {history.data?.items.length ? <ol className="space-y-2">
+            {history.data.items.map(decision => <li key={decision.id} className="border-b border-border py-2 last:border-0">
+              <strong>{animalChoiceLabel(decision.animal)}</strong>
+              <p><time dateTime={decision.resolvedAt}>{new Date(decision.resolvedAt).toLocaleString('ru-RU')}</time> · {decision.resolvedBy}</p>
+              <p>{decision.resolutionNote || 'Основание не указано'}</p>
+            </li>)}
+          </ol> : (!bindingHistory || history.data || history.error) && (problem.resolvedAt ? <>
+            <p>{[dateLabel(problem.resolvedAt), problem.resolvedBy].filter(Boolean).join(' · ')}</p>
+            <p>{problem.resolutionNote || 'Основание не указано'}</p>
+          </> : history.data && <p>Решений о привязке пока нет.</p>)}
         </details>}
         <details className="disclosure"><summary>Технические подробности</summary>
           <p>{problem.message}</p><p className="mono text-xs">{problem.code}</p>
@@ -165,35 +183,51 @@ function SexConflictEvents({ animalId, importId, asOf }: { animalId: string; imp
   </section>
 }
 
-function IssuesList({ unassignedTreatments, animalId, importId, asOf, initialCode, initialSheet, initialReason }: {
+function IssuesList({ unassignedTreatments, animalId, importId, asOf }: {
   unassignedTreatments: boolean
   animalId?: string
   importId?: string
   asOf?: string
-  initialCode: string
-  initialSheet: string
-  initialReason: string
 }) {
   const { user } = useAuth()
-  const [code, setCode] = useState(initialCode)
-  const [sheet, setSheet] = useState(initialSheet)
-  const [reason, setReason] = useState(initialReason)
-  const [status, setStatus] = useState<'open' | 'resolved' | ''>('open')
-  const [offset, setOffset] = useState(0)
+  const [params, setParams] = useSearchParams()
+  const code = params.get('code') ?? ''
+  const sheet = params.get('sheet') ?? ''
+  const reason = params.get('reason') ?? ''
+  const rawStatus = params.get('status')
+  const status: 'open' | 'resolved' | 'all' = rawStatus === 'resolved' || rawStatus === 'all' ? rawStatus : 'open'
+  const rawOffset = Number(params.get('offset'))
+  const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0
   const [selected, setSelected] = useState<Problem | null>(null)
   const [saved, setSaved] = useState(false)
-  const filters = {
+  const filters: Parameters<typeof getProblems>[0] = {
     code: code || undefined, codes: !code ? Object.keys(ISSUE_LABELS).join(',') : undefined, sheet: sheet || undefined,
-    reason: reason || undefined, status: status || undefined, import_id: importId, animal_id: animalId,
+    reason: reason || undefined, status: status === 'all' ? undefined : status, import_id: importId, animal_id: animalId,
     as_of: asOf, unassigned_treatments: unassignedTreatments || undefined, limit: LIMIT, offset,
   }
   const query = useQuery({ queryKey: ['problems', filters], queryFn: () => getProblems(filters) })
   const data = query.data
+  const lastOffset = data ? Math.max(0, Math.floor((data.total - 1) / LIMIT) * LIMIT) : undefined
+  useEffect(() => {
+    if (lastOffset === undefined || offset <= lastOffset) return
+    const next = new URLSearchParams(params)
+    if (lastOffset) next.set('offset', String(lastOffset))
+    else next.delete('offset')
+    setParams(next, { replace: true })
+  }, [lastOffset, offset, params, setParams])
+
+  function update(values: Partial<Record<'code' | 'sheet' | 'reason' | 'status' | 'offset', string>>) {
+    const next = new URLSearchParams(params)
+    next.delete('offset')
+    for (const [key, value] of Object.entries(values)) {
+      if (value) next.set(key, value)
+      else next.delete(key)
+    }
+    setParams(next)
+  }
+
   function filter(kind: string, source: string, cause = '') {
-    setCode(kind)
-    setSheet(source)
-    setReason(cause)
-    setOffset(0)
+    update({ code: kind, sheet: source, reason: cause })
   }
   return <>
     <div className="panel issue-filters">
@@ -203,10 +237,10 @@ function IssuesList({ unassignedTreatments, animalId, importId, asOf, initialCod
       <label><span className="label">Лист</span><select className="select" value={sheet} onChange={event => filter(code, event.target.value)}>
         <option value="">Все листы</option>{SHEETS.map(item => <option key={item}>{item}</option>)}
       </select></label>
-      <label><span className="label">Состояние</span><select className="select" value={status} onChange={event => { setStatus(event.target.value as typeof status); setOffset(0) }}>
-        <option value="open">Требуют проверки</option><option value="resolved">Решены</option><option value="">Все</option>
+      <label><span className="label">Состояние</span><select className="select" value={status} onChange={event => update({ status: event.target.value === 'open' ? '' : event.target.value })}>
+        <option value="open">Требуют проверки</option><option value="resolved">Решены</option><option value="all">Все</option>
       </select></label>
-      <button type="button" className="btn-secondary" onClick={() => { filter('', ''); setStatus('open') }}>Сбросить отбор</button>
+      <button type="button" className="btn-secondary" onClick={() => update({ code: '', sheet: '', reason: '', status: '' })}>Сбросить отбор</button>
       {!!data?.groups?.length && <details className="disclosure issue-groups"><summary>По листам и причинам</summary>
         <div>{data.groups.map(group => <button type="button" className="btn-secondary" key={JSON.stringify([group.code, group.sheet, group.reason])}
           aria-pressed={group.code === code && group.sheet === sheet && (group.reason ?? '') === reason}
@@ -240,10 +274,10 @@ function IssuesList({ unassignedTreatments, animalId, importId, asOf, initialCod
         })}</tbody>
       </table>}
     </section>}
-    {data && (offset > 0 || data.total > LIMIT) && <div className="pager">
+    {data && offset < data.total && (offset > 0 || data.total > LIMIT) && <div className="pager">
       <span>{offset + 1}–{Math.min(offset + LIMIT, data.total)} из {data.total}</span>
-      <div><button type="button" className="btn-secondary" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - LIMIT))}>Назад</button>
-        <button type="button" className="btn-secondary" disabled={offset + LIMIT >= data.total} onClick={() => setOffset(offset + LIMIT)}>Далее</button></div>
+      <div><button type="button" className="btn-secondary" disabled={!offset} onClick={() => update({ offset: offset > LIMIT ? String(offset - LIMIT) : '' })}>Назад</button>
+        <button type="button" className="btn-secondary" disabled={offset + LIMIT >= data.total} onClick={() => update({ offset: String(offset + LIMIT) })}>Далее</button></div>
     </div>}
     {selected && <IssuePanel problem={selected} editable={canResolve(user?.role, selected)} onClose={() => setSelected(null)} onSaved={() => { setSelected(null); setSaved(true) }} />}
   </>
@@ -262,7 +296,6 @@ export default function IssuesPage() {
       {(unassignedTreatments || animalId) && <Link className="text-action" to="/issues">Все замечания</Link>}
     </header>
     {sexReview && <SexConflictEvents animalId={animalId} importId={importId} asOf={asOf} />}
-    {!sexReview && <IssuesList key={params.toString()} animalId={animalId} importId={importId} asOf={asOf} unassignedTreatments={unassignedTreatments}
-      initialCode={params.get('code') ?? ''} initialSheet={params.get('sheet') ?? ''} initialReason={params.get('reason') ?? ''} />}
+    {!sexReview && <IssuesList key={JSON.stringify([animalId, importId, asOf, unassignedTreatments])} animalId={animalId} importId={importId} asOf={asOf} unassignedTreatments={unassignedTreatments} />}
   </div>
 }

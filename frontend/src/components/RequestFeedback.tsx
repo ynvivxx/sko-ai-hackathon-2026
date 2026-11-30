@@ -15,6 +15,21 @@ function applicationError(error: ApiError) {
     case 'INVALID_WITHDRAWAL_END': return 'Срок окончания раньше лечения или последнего введения.'
     case 'CONFLICTING_WITHDRAWAL_END': return 'Указанное окончание раньше окончания записанного периода ожидания.'
     case 'USE_EVENT_CORRECTION': return 'Ручную запись можно исправить в паспорте.'
+    case 'EMPTY_REGISTRY': return 'На листе «Реестр» нет строк с данными. Заполните его и загрузите книгу снова.'
+    case 'NO_USABLE_REGISTRY': return 'На листе «Реестр» нет строк, пригодных для импорта. Сверьте данные с шаблоном.'
+    case 'INVALID_REGISTRY_HEADERS': return 'На листе «Реестр» не хватает обязательных столбцов. Сверьте заголовки с шаблоном.'
+    case 'INVALID_WORKBOOK': return 'Не удалось прочитать книгу Excel. Проверьте файл и загрузите его снова.'
+    case 'INVALID_IMPORT': return 'Проверьте листы и столбцы книги по шаблону.'
+    case 'INVALID_FILE': return 'Выберите книгу Excel с расширением .xlsx.'
+    case 'EMPTY_FILE': return 'Выбранный файл пуст.'
+    case 'FILE_TOO_LARGE': return 'Размер файла превышает 200 МБ.'
+    case 'IMPORT_IN_PROGRESS': return 'Дождитесь завершения обработки другой книги.'
+    case 'ACTIVE_IMPORT_CHANGED': return 'Действующий реестр изменился. Обновите отчёт перед повтором.'
+    case 'PREVIEW_NOT_FOUND':
+    case 'PREVIEW_EXPIRED':
+    case 'PREVIEW_FILE_CHANGED': return 'Загрузите книгу заново для предварительной проверки.'
+    case 'IMPORT_NOT_COMPLETED':
+    case 'PREVIEW_NOT_COMPLETED': return 'Для активации нужна книга, прошедшая проверку.'
   }
   switch (error.status) {
     case 401: return 'Войдите в систему заново.'

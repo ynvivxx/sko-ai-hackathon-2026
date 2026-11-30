@@ -390,6 +390,14 @@ export interface ProblemListResponse {
   groups?: { code: string; sheet: string | null; count: number; referenceCount: number; reason: string | null }[];
 }
 
+export interface ResolutionDecision {
+  id: number;
+  animal: Pick<AnimalListItem, 'id' | 'inventoryNumber' | 'name' | 'inj'>;
+  resolvedBy: string;
+  resolvedAt: string;
+  resolutionNote: string | null;
+}
+
 export type MilkRestrictionStatus = 'restricted' | 'needs_review' | 'no_recorded_restriction';
 
 export interface MilkFacts {
@@ -506,6 +514,10 @@ export function getProblems(params: {
     if (v !== undefined && v !== '') q.set(k, String(v));
   }
   return request<ProblemListResponse>(`/api/problems?${q}`);
+}
+
+export function getProblemResolutionHistory(problemId: string): Promise<{ items: ResolutionDecision[] }> {
+  return request(`/api/problems/${encodeURIComponent(problemId)}/resolution-history`);
 }
 
 export function resolveProblem(problemId: string, animalId: string, note?: string): Promise<unknown> {
