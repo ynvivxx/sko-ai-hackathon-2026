@@ -129,6 +129,8 @@ function PassportPanel({ animalId, asOf: registryAsOf, importId: registryImportI
   const { identity, computedState: state } = passport
   const male = !heldScope && sexCategory(identity.sex) === 'male' && !identity.conflicts?.sex && !identity.conflicts?.['Пол']
   const tab = passportTab(requestedTab.key, male)
+  const referenceAt = operator ? params.get('milk_at') : null
+  const milkAt = referenceAt && referenceAt.slice(0, 10) === asOf ? referenceAt : undefined
   const animal = { id: passport.id, inventoryNumber: identity.inventoryNumber, name: identity.name, inj: identity.inj }
   const canEdit = user?.role === 'zootechnician' && currentImport && (!asOf || asOf === currentDay)
   const canAddEvent = eventTypesForAnimal(user?.role, identity.sex).length > 0
@@ -172,7 +174,8 @@ function PassportPanel({ animalId, asOf: registryAsOf, importId: registryImportI
         error={passportQuery.error} onRetry={() => void refresh()} />}
       {heldScope && registryImportId !== heldScope.importId && <p className="identity-meta">Активный реестр сменился. Паспорт обновится после закрытия формы.</p>}
       {controlBack && tab.key !== 'milk' && <Link className="text-action" to={controlBack}>К контролю</Link>}
-      {!male && <PassportMilkRestrictions animal={animal} importId={importId} asOf={asOf} showAll={tab.key === 'health'} currentImport={currentImport} onSource={setSourceRowId} />}
+      {!male && <PassportMilkRestrictions animal={animal} importId={importId} asOf={asOf} referenceAt={milkAt}
+        showAll={tab.key === 'health'} currentImport={currentImport} onSource={setSourceRowId} />}
       {identityConflicts.length > 0 && <section className="passport-priority passport-priority--review">
         <h3 className="passport-priority-title"><TriangleAlert size={17} aria-hidden="true" />
           {identityConflicts.length === 1 ? (FIELD_LABELS[identityConflicts[0][0]] ?? identityConflicts[0][0]) + ' — требуется уточнение' : 'Идентификация требует уточнения'}
@@ -339,6 +342,7 @@ export default function AnimalsPage() {
               next.delete('lactation')
               next.delete('lactation_offset')
               next.delete('event_offset')
+              next.delete('milk_at')
               setParams(next)
             }}>
               <span className="registry-mark"><Tag size={16} aria-hidden="true" /></span>

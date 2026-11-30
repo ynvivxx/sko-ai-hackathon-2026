@@ -53,10 +53,11 @@ function TreatmentRestriction({ treatment, onSource, onReview }: {
   </article>
 }
 
-export default function PassportMilkRestrictions({ animal, importId, asOf, showAll, currentImport, onSource }: {
+export default function PassportMilkRestrictions({ animal, importId, asOf, referenceAt, showAll, currentImport, onSource }: {
   animal: AnimalChoice
   importId?: string
   asOf?: string
+  referenceAt?: string
   showAll: boolean
   currentImport: boolean
   onSource: (id: string) => void
@@ -64,7 +65,7 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, showA
   const { user } = useAuth()
   const [selected, setSelected] = useState<MilkTreatment | null>(null)
   const [notice, setNotice] = useState('')
-  const at = milkReferenceAt(asOf)
+  const at = referenceAt ?? milkReferenceAt(asOf)
   const query = useQuery({
     ...(user?.role === 'operator' ? operatorRefreshOptions : {}),
     queryKey: ['milk-restrictions', 'animal', animal.id, importId, at],
@@ -90,6 +91,7 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, showA
       error={query.error} onRetry={() => void query.refetch()} />}
     {data && <>
       <h3 className="passport-priority-title"><Droplets size={18} aria-hidden="true" /><MilkStatusBadge status={data.status} /></h3>
+      {referenceAt && <p className="text-sm">На {formatMilkTime(data.at)}</p>}
       {data.status === 'restricted' && <>
         <p><strong>{data.until ? 'Срок до ' + formatMilkTime(data.until) : MILK_END_UNKNOWN}</strong></p>
         {governing[0] && <p>Основание: {governing[0].basis || NOT_SPECIFIED}{governing.length > 1 && ' · ещё ' + (governing.length - 1)}</p>}

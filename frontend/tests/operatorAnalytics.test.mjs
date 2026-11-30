@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 const source = await readFile(new URL('../src/lib/operatorAnalytics.ts', import.meta.url), 'utf8')
-const { describeOperatorMilkHistory, loadOperatorLactation, operatorControlReturn, operatorPassportUrl, currentOperatorRegistryUrl, resetOperatorRegistryPage } =
+const { describeOperatorMilkHistory, loadOperatorLactation, operatorControlReturn, operatorPassportUrl, currentOperatorRegistryUrl, resetOperatorRegistryPage, operatorPeriodPresets, recentOperatorPeriod } =
   await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(source)).toString('base64'))
 const period = '2026-06-01'
 const asOf = '2026-11-30'
@@ -128,4 +128,29 @@ test('moving to the active registry keeps the date and search while discarding t
   const missing = new URL(operatorControlReturn('view=registry&search=701&as_of=2026-11-27&import_id=one&offset=30&animalId=a', true), 'https://test.local')
   assert.deepEqual(Object.fromEntries(missing.searchParams), { view: 'registry', search: '701', as_of: '2026-11-27', import_id: 'one' })
   assert.equal(params.get('offset'), '30')
+})
+
+test('recent calendar ranges include seven days for a week and clamp missing month and leap dates', () => {
+  const [week, month, quarter, year, fiveYears] = operatorPeriodPresets
+  const instant = new Date('2024-03-30T20:05:00Z')
+  assert.deepEqual(recentOperatorPeriod(week, instant), { from: '2024-03-25', to: '2024-03-31' })
+  assert.deepEqual(recentOperatorPeriod(month, instant), { from: '2024-02-29', to: '2024-03-31' })
+  assert.deepEqual(recentOperatorPeriod(quarter, instant), { from: '2023-12-31', to: '2024-03-31' })
+  const leapDay = new Date('2024-02-29T10:00:00Z')
+  assert.deepEqual(recentOperatorPeriod(year, leapDay), { from: '2023-02-28', to: '2024-02-29' })
+  assert.deepEqual(recentOperatorPeriod(fiveYears, leapDay), { from: '2019-02-28', to: '2024-02-29' })
+})
+
+test('a period survives the passport return and opens an expired restriction at its recorded overlap', () => {
+  const params = new URLSearchParams('date_from=2022-01-07&date_to=2022-02-01&import_id=one&offset=30')
+  const historical = new URL(operatorPassportUrl(params, 'a', 'health', '2022-01-07T00:00:00+05:00'), 'https://test.local')
+  assert.equal(historical.searchParams.get('as_of'), '2022-01-07')
+  assert.equal(historical.searchParams.get('milk_at'), '2022-01-07T00:00:00+05:00')
+  const back = new URL(operatorControlReturn(historical.searchParams.get('control')), historical)
+  assert.deepEqual(Object.fromEntries(back.searchParams), {
+    offset: '30', date_from: '2022-01-07', date_to: '2022-02-01', import_id: 'one', animalId: 'a',
+  })
+  const milk = new URL(operatorPassportUrl(params, 'a', 'milk'), historical)
+  assert.equal(milk.searchParams.get('as_of'), '2022-02-01')
+  assert.equal(milk.searchParams.has('milk_at'), false)
 })

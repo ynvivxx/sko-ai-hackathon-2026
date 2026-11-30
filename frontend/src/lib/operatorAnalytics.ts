@@ -1,7 +1,7 @@
 import type { EventItem, LactationResponse } from './api'
 
 export const OPERATOR_ANALYTICS_PATH = '/operator/analytics'
-const controlParameters = ['view', 'search', 'offset', 'as_of', 'import_id', 'animalId'] as const
+const controlParameters = ['view', 'search', 'offset', 'as_of', 'date_from', 'date_to', 'import_id', 'animalId'] as const
 export const operatorRefreshOptions = {
   staleTime: 0,
   refetchInterval: 15_000,
@@ -29,11 +29,14 @@ function operatorScreenUrl(path: string, params: URLSearchParams) {
   return path + (params.size ? '?' + params : '')
 }
 
-export function operatorPassportUrl(params: URLSearchParams, animalId: string, tab: 'milk' | 'health') {
+export function operatorPassportUrl(params: URLSearchParams, animalId: string, tab: 'milk' | 'health', restrictionAt?: string) {
   const passport = new URLSearchParams({ animalId, tab })
-  for (const key of ['as_of', 'import_id']) {
-    const value = params.get(key)
-    if (value) passport.set(key, value)
+  const date = restrictionAt?.slice(0, 10) || params.get('date_to') || params.get('as_of')
+  const importId = params.get('import_id')
+  if (date) passport.set('as_of', date)
+  if (importId) passport.set('import_id', importId)
+  if (tab === 'health' && restrictionAt) {
+    passport.set('milk_at', restrictionAt)
   }
   const back = controlQuery(params)
   back.set('animalId', animalId)
@@ -43,7 +46,7 @@ export function operatorPassportUrl(params: URLSearchParams, animalId: string, t
 
 export function resetOperatorRegistryPage(params: URLSearchParams) {
   const next = new URLSearchParams(params)
-  for (const key of ['offset', 'animalId', 'tab', 'event_offset', 'lactation', 'lactation_offset', 'history', 'control']) next.delete(key)
+  for (const key of ['offset', 'animalId', 'tab', 'event_offset', 'lactation', 'lactation_offset', 'history', 'control', 'milk_at']) next.delete(key)
   return next
 }
 
@@ -51,6 +54,33 @@ export function currentOperatorRegistryUrl(path: '/animals' | typeof OPERATOR_AN
   const next = resetOperatorRegistryPage(params)
   next.delete('import_id')
   return operatorScreenUrl(path, next)
+}
+
+export const operatorPeriodPresets = [
+  { key: 'week', label: 'Неделя', months: 0 },
+  { key: 'month', label: 'Месяц', months: 1 },
+  { key: 'quarter', label: '3 месяца', months: 3 },
+  { key: 'year', label: '1 год', months: 12 },
+  { key: 'fiveYears', label: '5 лет', months: 60 },
+] as const
+
+export function operatorFarmToday(now = new Date()) {
+  return new Date(now.getTime() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+export function recentOperatorPeriod(preset: typeof operatorPeriodPresets[number], now = new Date()) {
+  const to = operatorFarmToday(now)
+  const from = new Date(to + 'T00:00:00Z')
+  const day = from.getUTCDate()
+  if (preset.months === 0) {
+    from.setUTCDate(day - 6)
+  } else {
+    from.setUTCMonth(from.getUTCMonth() - preset.months, 1)
+    const lastDay = new Date(from.getTime())
+    lastDay.setUTCMonth(lastDay.getUTCMonth() + 1, 0)
+    from.setUTCDate(Math.min(day, lastDay.getUTCDate()))
+  }
+  return { from: from.toISOString().slice(0, 10), to }
 }
 
 type Reading = { value: number | null; status: 'valid' | 'missing' | 'invalid' }

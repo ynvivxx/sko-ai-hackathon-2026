@@ -441,6 +441,7 @@ export interface MilkRestrictionRow extends MilkRestriction {
   inj: string | null;
   name: string | null;
   currentGroup: string | null;
+  restrictionAt?: string;
 }
 
 export interface MilkRestrictionList {
@@ -455,6 +456,8 @@ export interface MilkRestrictionList {
 
 export interface MilkRestrictionListParams {
   at?: string;
+  date_from?: string;
+  date_to?: string;
   import_id?: string;
   search?: string;
   status?: MilkRestrictionStatus;

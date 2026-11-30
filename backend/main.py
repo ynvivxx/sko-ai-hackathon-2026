@@ -47,7 +47,10 @@ from db import connect, init_db
 from farm_time import cutoff_date
 from idempotency import operation_identity
 from event_rules import validate_manual_fact, validate_treatment_timing, EventRuleError
-from milk_restrictions import reference_time, animal_restrictions, STATUSES as MILK_RESTRICTION_STATUSES
+from milk_restrictions import (
+    reference_time, restriction_period, animal_restrictions, animal_restrictions_in_period,
+    STATUSES as MILK_RESTRICTION_STATUSES,
+)
 from manual_resolutions import save_resolution
 from importer import import_workbook, classify_status, compute_payload_hash, normalize_key, IMPORTER_VERSION
 from schemas import validate_event_data
@@ -1781,13 +1784,23 @@ def _milk_treatment_rows(db, iid, at, animal_id=None):
 @app.get('/api/milk-restrictions')
 def milk_restriction_list(
     at: str | None = Query(None), import_id: str | None = Query(None),
+    date_from: str | None = Query(None), date_to: str | None = Query(None),
     status: str | None = Query(None), search: str | None = Query(None), group: str | None = Query(None),
     include_exited: bool = Query(False), limit: int = Query(50,ge=1,le=500), offset: int = Query(0,ge=0),
     user: dict = Depends(require_read),
 ):
-    moment = _milk_at(at)
     if status is not None and status not in MILK_RESTRICTION_STATUSES:
         _error(422,'INVALID_MILK_STATUS','Допустимы restricted, needs_review, no_recorded_restriction')
+    period_start = None
+    if date_from is not None or date_to is not None:
+        if at is not None or status not in (None, 'restricted'):
+            _error(422, 'INVALID_MILK_PERIOD_FILTER', 'За период доступны действовавшие ограничения по молоку. Укажите диапазон вместо даты среза.')
+        try:
+            period_start, moment = restriction_period(date_from, date_to)
+        except (TypeError, ValueError, OverflowError):
+            _error(422, 'INVALID_MILK_PERIOD', 'Укажите начало и конец периода в формате ГГГГ-ММ-ДД. Конец не может быть раньше начала или позже сегодняшнего дня.')
+    else:
+        moment = _milk_at(at)
     with connect() as db:
         iid = import_id or _current_import_id(db)
         patients = _herd_items(db,iid,moment.date().isoformat(),search) if iid else []
@@ -1799,7 +1812,16 @@ def milk_restriction_list(
         treatments = {}
         for ev in _milk_treatment_rows(db,iid,moment) if iid else []:
             treatments.setdefault(ev['animal_id'],[]).append(ev)
-        items = [{**animal, 'animalStatus':animal['status'], **animal_restrictions(treatments.get(animal['id'],[]),moment)} for animal in patients]
+        items = []
+        for animal in patients:
+            events = treatments.get(animal['id'], [])
+            if period_start is not None:
+                restriction = animal_restrictions_in_period(events, period_start, moment)
+                if restriction is None:
+                    continue
+            else:
+                restriction = animal_restrictions(events, moment)
+            items.append({**animal, 'animalStatus': animal['status'], **restriction})
         # Status is a milk restriction state; keep the herd's state separately.
         counts = {key:sum(a['status']==key for a in items) for key in MILK_RESTRICTION_STATUSES}
         if status:

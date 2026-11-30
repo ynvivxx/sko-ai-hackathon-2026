@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Search } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
-import DateInput from '../components/DateInput'
 import MilkStatusBadge from '../components/MilkStatusBadge'
+import OperatorDateRange from '../components/OperatorDateRange'
 import RequestFeedback from '../components/RequestFeedback'
 import OperatorRefresh from '../components/OperatorRefresh'
 import OperatorRegistryStatus, { OPERATOR_ACTIVE_REGISTRY_KEY } from '../components/OperatorRegistryStatus'
 import { getAnimals, getMilkRestrictions } from '../lib/api'
 import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN } from '../lib/milkRestrictions'
-import { NOT_SPECIFIED } from '../lib/presentation'
+import { dateLabel, NOT_SPECIFIED } from '../lib/presentation'
 import { currentOperatorRegistryUrl, OPERATOR_ANALYTICS_PATH, operatorPassportUrl, operatorRefreshOptions, resetOperatorRegistryPage } from '../lib/operatorAnalytics'
 
 const PAGE_SIZE = 30
@@ -22,17 +22,21 @@ export default function OperatorAnalyticsPage() {
   const [changedRegistry, setChangedRegistry] = useState(false)
   const registry = params.get('view') === 'registry'
   const search = params.get('search') ?? ''
-  const asOf = params.get('as_of') || undefined
+  const dateFrom = params.get('date_from') || ''
+  const dateTo = params.get('date_to') || ''
+  const isPeriod = !!(dateFrom || dateTo)
+  const asOf = (isPeriod ? dateTo : params.get('as_of')) || undefined
   const importId = params.get('import_id') || undefined
   const rawOffset = Number(params.get('offset'))
   const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0
   const selected = params.get('animalId')
-  const at = milkReferenceAt(asOf)
+  const restrictionDates = isPeriod ? { date_from: dateFrom, date_to: dateTo, include_exited: true }
+    : { at: milkReferenceAt(asOf) }
   const common = { import_id: importId, search: search || undefined, limit: PAGE_SIZE, offset }
   const restrictionQuery = useQuery({
     ...operatorRefreshOptions,
-    queryKey: ['milk-restrictions', 'operator-control', common, at],
-    queryFn: () => getMilkRestrictions({ ...common, status: 'restricted', at }),
+    queryKey: ['milk-restrictions', 'operator-control', common, restrictionDates],
+    queryFn: () => getMilkRestrictions({ ...common, ...restrictionDates, status: 'restricted' }),
     enabled: !registry,
   })
   const registryQuery = useQuery({
@@ -45,6 +49,7 @@ export default function OperatorAnalyticsPage() {
   const page = query.data
   const restrictionPage = registry ? undefined : restrictionQuery.data
   const date = asOf ?? (registry ? registryQuery.data?.asOfDate : restrictionPage?.at.slice(0, 10))
+  const restrictionHeading = isPeriod ? 'Ограничения за период' : 'Действующие ограничения'
 
   useEffect(() => {
     if (importId) {
@@ -77,12 +82,23 @@ export default function OperatorAnalyticsPage() {
     if (importId) void queryClient.refetchQueries({ queryKey: OPERATOR_ACTIVE_REGISTRY_KEY, type: 'active' }, { cancelRefetch: false })
   }
 
+  function changeDates(period: { from: string; to: string } | undefined, date?: string) {
+    const next = resetOperatorRegistryPage(params)
+    for (const key of ['as_of', 'date_from', 'date_to']) next.delete(key)
+    if (period) {
+      next.set('date_from', period.from)
+      next.set('date_to', period.to)
+    } else if (date) {
+      next.set('as_of', date)
+    }
+    setParams(next)
+  }
+
   return <div className="dashboard operator-control">
     <header className="page-heading">
-      <div><h1>На контроле</h1><p>Действующие ограничения и переход к истории контрольных доек.</p></div>
-      <label className="date-control"><span>Дата среза</span>
-        <DateInput aria-label="Дата среза" value={date ?? ''} onValueChange={value => update('as_of', value)} />
-      </label>
+      <div><h1>На контроле</h1><p>Ограничения по молоку и переход к истории контрольных доек.</p></div>
+      <OperatorDateRange date={date} period={isPeriod ? { from: dateFrom, to: dateTo } : undefined}
+        onDate={value => changeDates(undefined, value)} onPeriod={value => changeDates(value)} />
     </header>
     <div className="operator-read-controls">
       <OperatorRegistryStatus pinnedImport={importId} currentUrl={currentOperatorRegistryUrl(OPERATOR_ANALYTICS_PATH, params)} />
@@ -102,7 +118,7 @@ export default function OperatorAnalyticsPage() {
       </form>
       <label className="operator-view-label"><span className="sr-only">Что показать</span>
         <select className="select" value={registry ? 'registry' : 'restricted'} onChange={event => update('view', event.target.value === 'registry' ? 'registry' : '')}>
-          <option value="restricted">Действующие ограничения</option>
+          <option value="restricted">{restrictionHeading}</option>
           <option value="registry">Поиск по реестру</option>
         </select>
       </label>
@@ -110,19 +126,22 @@ export default function OperatorAnalyticsPage() {
 
     {query.isPending && <p className="panel section-note" role="status">Загрузка записей…</p>}
     {query.error && <div className="panel section-note"><RequestFeedback message={page ? 'Не удалось обновить. Показаны последние полученные данные.' : 'Не удалось загрузить записи.'} error={query.error} onRetry={refresh} /></div>}
-    {page && <section className="panel" aria-label={registry ? 'Животные в реестре' : 'Действующие ограничения'}>
-      <div className="panel-heading"><h2>{registry ? 'Животные в реестре' : 'Действующие ограничения'}</h2>
+    {page && <section className="panel" aria-label={registry ? 'Животные в реестре' : restrictionHeading}>
+      <div className="panel-heading"><h2>{registry ? 'Животные в реестре' : restrictionHeading}</h2>
         <p className="text-sm text-text-secondary">Животных · {count.format(page.total)}</p>
       </div>
+      {isPeriod && dateFrom && dateTo && <p className="section-note operator-period-caption">
+        {registry ? 'Реестр на конец периода · ' + dateLabel(dateTo) : dateLabel(dateFrom) + ' — ' + dateLabel(dateTo) + ' включительно'}
+      </p>}
       {!registry && restrictionPage && restrictionPage.unassignedTreatments > 0 && <p className="section-note text-sm">
-        Лечения без подтверждённой привязки · {count.format(restrictionPage.unassignedTreatments)}.{' '}
+        {isPeriod ? 'Лечения без подтверждённой привязки на конец периода' : 'Лечения без подтверждённой привязки'} · {count.format(restrictionPage.unassignedTreatments)}.{' '}
         <Link className="text-action" to={'/issues?' + new URLSearchParams({
           unassigned_treatments: 'true', ...(asOf ? { as_of: asOf } : {}),
           ...(importId ? { import_id: importId } : {}),
         })}>Посмотреть записи</Link>
       </p>}
       {page.items.length === 0
-        ? <p className="section-note">{offset ? 'На этой странице записей нет.' : !page.importId ? 'Реестр ещё не загружен.' : registry ? 'По выбранным условиям животных нет.' : 'По выбранным условиям действующих ограничений нет.'}</p>
+        ? <p className="section-note">{offset ? 'На этой странице записей нет.' : !page.importId ? 'Реестр ещё не загружен.' : registry ? 'По выбранным условиям животных нет.' : isPeriod ? 'За выбранный период ограничения не найдены.' : 'По выбранным условиям действующих ограничений нет.'}</p>
         : <div className="passport-table-scroll" role="region" aria-label="Таблица контроля" tabIndex={0}>
           <table className="tbl operator-control-table">
             <thead><tr><th scope="col">Инв. номер</th><th scope="col">ИНЖ</th><th scope="col">Кличка</th><th scope="col">Группа</th>
@@ -133,8 +152,13 @@ export default function OperatorAnalyticsPage() {
               <th scope="row" className="operator-animal-name">{animal.name || NOT_SPECIFIED}</th>
               <td>{animal.currentGroup || NOT_SPECIFIED}</td>
               {'until' in animal && <td>
-                <MilkStatusBadge status={animal.status} />
-                <Link className="text-action block mt-1" to={operatorPassportUrl(params, animal.id, 'health')}>{animal.until ? formatMilkTime(animal.until) : MILK_END_UNKNOWN}</Link>
+                {isPeriod ? <span className="badge-warn">Действовало в периоде</span> : <MilkStatusBadge status={animal.status} />}
+                {animal.restrictionAt ? <div className="operator-period-restriction">
+                  <p>{animal.until ? 'Срок до ' + formatMilkTime(animal.until) : MILK_END_UNKNOWN}</p>
+                  <Link className="text-action" to={operatorPassportUrl(params, animal.id, 'health', animal.restrictionAt)}>
+                    Открыть на {dateLabel(animal.restrictionAt.slice(0, 10))}
+                  </Link>
+                </div> : <Link className="text-action block mt-1" to={operatorPassportUrl(params, animal.id, 'health')}>{animal.until ? formatMilkTime(animal.until) : MILK_END_UNKNOWN}</Link>}
               </td>}
               <td><Link className="text-action" to={operatorPassportUrl(params, animal.id, 'milk')} aria-label={'Открыть паспорт ' + (animal.name || animal.inventoryNumber || animal.inj || 'животного')}>Открыть паспорт</Link></td>
             </tr>)}</tbody>

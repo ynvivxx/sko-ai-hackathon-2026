@@ -110,6 +110,53 @@ class MilkRestrictions(unittest.TestCase):
         result=self.state('2026-01-01T00:00:00+05:00')
         self.assertEqual(result['status'],'restricted');self.assertIsNone(result['until'])
 
+    def test_period_includes_a_restriction_that_ended_before_the_last_day(self):
+        self.assertEqual(self.review().status_code, 200)
+        operator = self.roles['operator']
+        endpoint = '/api/milk-restrictions'
+        period = {'date_from': '2022-01-07', 'date_to': '2022-02-01', 'status': 'restricted', 'search': '1001'}
+        response = self.client.get(endpoint, headers=operator, params={**period, 'limit': 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['counts']['restricted'], 1)
+        row, = result['items']
+        self.assertEqual(row['id'], self.animal)
+        self.assertEqual(row['until'], '2022-01-08T10:00:00+05:00')
+        self.assertEqual(row['restrictionAt'], '2022-01-07T00:00:00+05:00')
+        self.assertEqual(self.state(row['restrictionAt'])['status'], 'restricted')
+        self.assertEqual(self.state(result['at'])['status'], 'no_recorded_restriction')
+        second = self.client.get(endpoint, headers=operator, params={**period, 'limit': 1, 'offset': 1}).json()
+        self.assertEqual((second['total'], second['items']), (1, []))
+        wrong_search = self.client.get(endpoint, headers=operator, params={**period, 'search': 'no-match'}).json()
+        self.assertEqual(wrong_search['total'], 0)
+
+    def test_period_boundary_excludes_exact_end_and_treatment_after_the_period(self):
+        created = self.create(milk_withhold_days=None, milk_restriction_until='2022-01-08T00:00:00+05:00')
+        self.assertEqual(created.status_code, 200, created.text)
+        for first, last, expected in [
+            ('2021-12-30', '2022-01-01', 0),
+            ('2022-01-07', '2022-01-07', 1),
+            ('2022-01-08', '2022-01-08', 0),
+        ]:
+            response = self.client.get('/api/milk-restrictions', headers=self.roles['operator'],
+                params={'date_from': first, 'date_to': last, 'search': '1001'})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['total'], expected)
+
+    def test_period_includes_open_restrictions_and_rejects_invalid_filters(self):
+        self.assertEqual(self.review(treatment_completed=False, last_administration_at=None).status_code, 200)
+        endpoint = '/api/milk-restrictions'
+        dates = {'date_from': '2025-01-01', 'date_to': '2025-01-31'}
+        result = self.client.get(endpoint, headers=self.roles['operator'], params=dates).json()
+        row, = result['items']
+        self.assertEqual(row['status'], 'restricted')
+        self.assertIsNone(row['until'])
+        for params in [{'date_to': '2022-02-01'}, {'date_from': '20220101', 'date_to': '2022-02-01'},
+            {'date_from': '2022-02-01', 'date_to': '2022-01-01'}, {**dates, 'date_to': '2099-01-01'},
+            {**dates, 'at': '2025-01-05T10:00:00+05:00'}, {**dates, 'status': 'needs_review'}]:
+            self.assertEqual(self.client.get(endpoint, headers=self.roles['operator'], params=params).status_code, 422)
+
     def test_zero_is_known_but_absent_period_is_not_zero(self):
         self.assertEqual(self.review(milk_withhold_days=0).status_code,200)
         self.assertEqual(self.state()['status'],'no_recorded_restriction')

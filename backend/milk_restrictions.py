@@ -3,7 +3,7 @@
 No drug-name inference, no prescription generation and no first-day+course
 calculation. Legacy uncertainty stays visible until reliable facts exist.
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 
 from farm_time import FARM_TIMEZONE
@@ -21,6 +21,16 @@ def reference_time(value=None):
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError('at должен содержать время и часовой пояс, например 2026-11-28T12:00:00+05:00')
     return parsed.astimezone(FARM_TIMEZONE)
+
+
+def restriction_period(date_from, date_to, *, now=None):
+    if date_from is None or date_to is None:
+        raise ValueError('Expected both calendar dates')
+    start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    current = now if now is not None else reference_time()
+    if start.isoformat() != date_from or end.isoformat() != date_to or not start <= end <= current.date():
+        raise ValueError('Invalid calendar period')
+    return datetime.combine(start, time.min, FARM_TIMEZONE), min(datetime.combine(end, time.max, FARM_TIMEZONE), current)
 
 
 def parse_recorded_time(value):
@@ -110,3 +120,25 @@ def animal_restrictions(events, at):
     until = max(finite) if restricted and len(finite)==len(restricted) else None
     return {'status':status,'until':until,'hasUncertainty':bool(unknown),
             'treatments':treatments,'treatmentCount':len(treatments)}
+
+
+def animal_restrictions_in_period(events, start, end):
+    """Use the recorded rules at the first possible overlap for each treatment."""
+    matches = []
+    for event in events:
+        try:
+            event_day = date.fromisoformat(event['event_date'])
+        except (TypeError, ValueError):
+            continue
+        at = max(start, datetime.combine(event_day, time.min, FARM_TIMEZONE))
+        if at > end:
+            continue
+        treatment = treatment_restriction(event, at)
+        if treatment['status'] == 'restricted':
+            matches.append(at)
+    if not matches:
+        return None
+    # The link and displayed end describe the same animal snapshot at an evidenced instant.
+    at = max(matches)
+    visible = [event for event in events if not event['event_date'] or event['event_date'] <= at.date().isoformat()]
+    return {**animal_restrictions(visible, at), 'restrictionAt': at.isoformat()}
