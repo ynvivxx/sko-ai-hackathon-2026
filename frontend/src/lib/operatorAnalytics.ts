@@ -1,7 +1,7 @@
 import type { EventItem, LactationResponse } from './api'
 
 export const OPERATOR_ANALYTICS_PATH = '/operator/analytics'
-const controlParameters = ['view', 'search', 'offset', 'as_of', 'date_from', 'date_to', 'import_id', 'animalId'] as const
+const controlParameters = ['view', 'search', 'offset', 'as_of', 'date_from', 'date_to', 'import_id', 'animalId', 'metric', 'days', 'details', 'day', 'detail_offset'] as const
 export const operatorRefreshOptions = {
   staleTime: 0,
   refetchInterval: 15_000,
@@ -29,9 +29,9 @@ function operatorScreenUrl(path: string, params: URLSearchParams) {
   return path + (params.size ? '?' + params : '')
 }
 
-export function operatorPassportUrl(params: URLSearchParams, animalId: string, tab: 'milk' | 'health', restrictionAt?: string) {
+export function operatorPassportUrl(params: URLSearchParams, animalId: string, tab: 'milk' | 'health', restrictionAt?: string, cutoff?: string) {
   const passport = new URLSearchParams({ animalId, tab })
-  const date = restrictionAt?.slice(0, 10) || params.get('date_to') || params.get('as_of')
+  const date = restrictionAt?.slice(0, 10) || cutoff || params.get('date_to') || params.get('as_of')
   const importId = params.get('import_id')
   if (date) passport.set('as_of', date)
   if (importId) passport.set('import_id', importId)
@@ -54,6 +54,19 @@ export function currentOperatorRegistryUrl(path: '/animals' | typeof OPERATOR_AN
   const next = resetOperatorRegistryPage(params)
   next.delete('import_id')
   return operatorScreenUrl(path, next)
+}
+
+export function operatorChartUrl(params: URLSearchParams) {
+  const next = resetOperatorRegistryPage(params)
+  for (const key of ['view', 'search', 'date_from', 'date_to']) next.delete(key)
+  return operatorScreenUrl(OPERATOR_ANALYTICS_PATH, next)
+}
+
+export function operatorListUrl(params: URLSearchParams, view: 'attention' | 'restricted') {
+  const next = resetOperatorRegistryPage(params)
+  for (const key of ['search', 'as_of', 'date_from', 'date_to']) next.delete(key)
+  next.set('view', view)
+  return operatorScreenUrl(OPERATOR_ANALYTICS_PATH, next)
 }
 
 export const operatorPeriodPresets = [

@@ -131,6 +131,76 @@ class MilkRestrictions(unittest.TestCase):
         wrong_search = self.client.get(endpoint, headers=operator, params={**period, 'search': 'no-match'}).json()
         self.assertEqual(wrong_search['total'], 0)
 
+    def test_operator_trend_deduplicates_daily_cases_and_preserves_milk_overlap(self):
+        self.assertEqual(self.review().status_code, 200)
+        for end in ('2022-01-08T00:00:00+05:00', '2022-01-02T10:00:00+05:00'):
+            created = self.create(last_administration_at=None, milk_withhold_days=None, milk_restriction_until=end)
+            self.assertEqual(created.status_code, 200, created.text)
+        with db.connect() as conn:
+            another = conn.execute('SELECT animal_id FROM animal_snapshots WHERE import_id=? AND animal_id<>?',
+                                   (self.iid, self.animal)).fetchone()[0]
+            conn.execute("""INSERT INTO events(import_id,animal_id,type,event_date,data_json,source,source_sheet,resolution_status)
+                VALUES (?,?,'treatment','2022-01-02',?,'manual','manual','resolved')""",
+                (self.iid, another, json.dumps({'diagnosis':'Сверка журнала'})))
+
+        url = '/api/operator/health-trend'
+        headers = self.roles['operator']
+        for period in (7, 14, 21, 30):
+            response = self.client.get(url, headers=headers, params={'days':period, 'as_of':'2022-01-08'})
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+            self.assertEqual(len(payload['points']), period)
+            by_date = {row['date']: row for row in payload['points']}
+            self.assertEqual(by_date['2022-01-02']['treatments'], 2)
+            self.assertEqual(by_date['2022-01-08']['treatments'], 0)
+            self.assertEqual(by_date['2022-01-08']['restrictions'], 1)
+            self.assertEqual(payload['activeAtCutoff'], 0)
+            self.assertEqual(payload['totals']['restrictions'], 1)
+            self.assertEqual(payload['totals']['treatments'], 2)
+        day = self.client.get(url, headers=headers, params={'as_of':'2022-01-08','day':'2022-01-08',
+                              'metric':'restrictions'}).json()['details']
+        self.assertEqual(day['total'], 1)
+        record, = day['items'][0]['records']
+        self.assertEqual(record['eventId'], self.legacy)
+        self.assertEqual(day['reasons'], [{'code':'confirmed_last_administration_plus_recorded_period','count':1}])
+        self.assertEqual(self.state(record['restrictionAt'])['status'], 'restricted')
+        args = {'as_of':'2022-01-08','days':14,'day':'2022-01-02','metric':'treatments','limit':1}
+        page_one, page_two = [self.client.get(url, headers=headers, params={**args, 'offset':off}).json()['details']
+                              for off in (0,1)]
+        self.assertEqual((page_one['total'], page_two['total']), (2, 2))
+        self.assertNotEqual(page_one['items'][0]['animal']['id'], page_two['items'][0]['animal']['id'])
+        period_details = self.client.get(url, headers=headers, params={'as_of':'2022-01-08','days':14,
+                                         'metric':'restrictions'}).json()['details']
+        self.assertEqual(period_details['unassignedTreatments'], 1)
+        self.assertEqual(len(period_details['reasons']), 2)
+        self.assertTrue(all(group['count'] == 1 for group in period_details['reasons']))
+
+        cancelled = self.client.post(f"/api/events/{created.json()['id']}/cancel", headers=self.vet,
+                                     json={'version':1,'note':'Контроль отмены'})
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        refreshed = self.client.get(url, headers=headers, params={**args, 'limit':20}).json()['details']
+        self.assertEqual(refreshed['total'], 2)
+        animal = next(row for row in refreshed['items'] if row['animal']['id'] == self.animal)
+        self.assertEqual(len(animal['records']), 1)
+        self.assertEqual(self.client.get(url, headers=headers, params={'days':31}).status_code, 422)
+        self.assertEqual(self.client.get(url, headers=headers, params={'as_of':'2022-01-08','day':'2022-01-01',
+                             'metric':'treatments'}).status_code, 422)
+        for role in ('manager', 'zootechnician', 'veterinarian'):
+            self.assertEqual(self.client.get(url, headers=self.roles[role]).status_code, 403)
+        self.assertEqual(self.client.get(url).status_code, 401)
+
+    def test_operator_trend_uses_confirmed_end_even_if_treatment_is_open(self):
+        created = self.create(treatment_completed=False, last_administration_at=None, milk_withhold_days=None,
+                              milk_restriction_until='2022-01-04T00:00:00+05:00')
+        self.assertEqual(created.status_code, 200, created.text)
+        response = self.client.get('/api/operator/health-trend', headers=self.roles['operator'],
+                                   params={'as_of':'2022-01-04','metric':'restrictions','day':'2022-01-03'})
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual([point['restrictions'] for point in payload['points'][-3:]], [1,1,0])
+        self.assertEqual(payload['details']['reasons'], [{'code':'TREATMENT_ONGOING','count':1}])
+        self.assertEqual(payload['activeAtCutoff'], 0)
+
     def test_period_boundary_excludes_exact_end_and_treatment_after_the_period(self):
         created = self.create(milk_withhold_days=None, milk_restriction_until='2022-01-08T00:00:00+05:00')
         self.assertEqual(created.status_code, 200, created.text)

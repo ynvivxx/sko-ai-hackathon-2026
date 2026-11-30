@@ -24,7 +24,7 @@ import import_preview
 import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zipfile import BadZipFile
 from openpyxl.utils.exceptions import InvalidFileException
@@ -45,6 +45,7 @@ from fastapi.responses import JSONResponse
 
 from db import connect, init_db
 from farm_time import cutoff_date
+from operator_health import health_trend
 from idempotency import operation_identity
 from event_rules import validate_manual_fact, validate_treatment_timing, EventRuleError
 from milk_restrictions import (
@@ -1800,6 +1801,51 @@ def _milk_treatment_rows(db, iid, at, animal_id=None):
             event['_milk_review'] = {'id':review['id'],'revision':review['revision'],
                 'reviewedBy':review['reviewed_by'],'reviewedAt':review['reviewed_at']}
     return events
+
+
+@app.get('/api/operator/health-trend')
+def operator_health_trend(
+    days: int = Query(7), as_of: str | None = Query(None), import_id: str | None = Query(None),
+    metric: str | None = Query(None, pattern='^(treatments|restrictions)$'), day: str | None = Query(None),
+    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), user: dict = Depends(require_read),
+):
+    if user['role'] != 'operator':
+        _error(403, 'FORBIDDEN', 'Эта статистика доступна оператору')
+    if days not in (7, 14, 21, 30):
+        _error(422, 'INVALID_TREND_PERIOD', 'Выберите период 7, 14, 21 или 30 дней')
+    now = reference_time()
+    try:
+        last = date.fromisoformat(cutoff_date(as_of, now=now))
+        first = last - timedelta(days=days - 1)
+        start, end = restriction_period(first.isoformat(), last.isoformat(), now=now)
+        selected = date.fromisoformat(day) if day is not None else None
+        if selected and (not metric or selected.isoformat() != day or not first <= selected <= last):
+            raise ValueError('Selected day is outside the trend period')
+    except (ValueError, TypeError, OverflowError):
+        _error(422, 'INVALID_TREND_DATE', 'Укажите дату среза не позже сегодняшнего дня и день внутри периода')
+
+    with connect() as db:
+        db.execute('BEGIN')
+        iid = import_id or _current_import_id(db)
+        if import_id and not db.execute('SELECT 1 FROM imports WHERE id=?', (import_id,)).fetchone():
+            _error(404, 'IMPORT_NOT_FOUND', 'Выбранный реестр не найден')
+        members = []
+        for animal in _herd_items(db, iid, last.isoformat()) if iid else []:
+            if not animal.get('excludedByBirthDate'):
+                members.append({
+                    **{key: animal[key] for key in ('id', 'inventoryNumber', 'inj', 'name', 'currentGroup')},
+                    'milkEligible': sex_category(animal.get('sex')) != 'male',
+                    'currentlyInScope': animal['statusCategory'] != 'exited',
+                })
+        events = _milk_treatment_rows(db, iid, end) if iid else []
+        result = health_trend(members, events, start, end, metric, selected, limit, offset)
+        if 'details' in result:
+            details = result['details']
+            details['unassignedTreatments'] = db.execute("""SELECT COUNT(*) FROM events
+                WHERE (import_id=? OR source='manual') AND type='treatment' AND record_status='active'
+                AND (resolution_status!='resolved' OR animal_id IS NULL) AND event_date BETWEEN ? AND ?""",
+                (iid, details['from'], details['to'])).fetchone()[0] if iid else 0
+        return {**result, 'importId': iid, 'from': first.isoformat(), 'to': last.isoformat(), 'at': end.isoformat()}
 
 
 @app.get('/api/milk-restrictions')

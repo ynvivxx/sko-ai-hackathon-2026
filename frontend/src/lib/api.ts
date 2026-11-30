@@ -484,6 +484,45 @@ export function getMilkRestrictions(params: MilkRestrictionListParams): Promise<
   return request('/api/milk-restrictions?' + query);
 }
 
+export type OperatorHealthMetric = 'treatments' | 'restrictions';
+export type OperatorHealthPoint = { date: string } & Record<OperatorHealthMetric, number>;
+export interface OperatorHealthTrend {
+  importId: string | null;
+  from: string;
+  to: string;
+  at: string;
+  points: OperatorHealthPoint[];
+  totals: Record<OperatorHealthMetric, number>;
+  activeAtCutoff: number;
+  details?: {
+    from: string;
+    to: string;
+    total: number;
+    offset: number;
+    limit: number;
+    reasons: { code: string; count: number }[];
+    needsReview: number;
+    unassignedTreatments: number;
+    items: {
+      animal: Pick<AnimalListItem, 'id' | 'inventoryNumber' | 'inj' | 'name' | 'currentGroup'>;
+      records: (Pick<MilkTreatment, 'eventId' | 'date' | 'diagnosis' | 'drug' | 'basis' | 'until' | 'calculationMethod' | 'reason'> & {
+        restrictionAt?: string;
+      })[];
+    }[];
+  };
+}
+
+export function getOperatorHealthTrend(params: {
+  days: number; as_of?: string; import_id?: string; metric?: OperatorHealthMetric;
+  day?: string; offset?: number; limit?: number;
+}): Promise<OperatorHealthTrend> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return request('/api/operator/health-trend?' + query);
+}
+
 export function getAnimalMilkRestrictions(id: string, params?: { import_id?: string; at?: string }): Promise<AnimalMilkRestriction> {
   const query = new URLSearchParams();
   if (params?.import_id) query.set('import_id', params.import_id);

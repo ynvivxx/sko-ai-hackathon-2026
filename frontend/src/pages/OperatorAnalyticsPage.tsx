@@ -7,15 +7,22 @@ import OperatorDateRange from '../components/OperatorDateRange'
 import RequestFeedback from '../components/RequestFeedback'
 import OperatorRefresh from '../components/OperatorRefresh'
 import OperatorRegistryStatus, { OPERATOR_ACTIVE_REGISTRY_KEY } from '../components/OperatorRegistryStatus'
+import OperatorHealthPanel from '../components/OperatorHealthPanel'
 import { getAnimals, getMilkRestrictions } from '../lib/api'
 import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN } from '../lib/milkRestrictions'
 import { dateLabel, NOT_SPECIFIED } from '../lib/presentation'
-import { currentOperatorRegistryUrl, OPERATOR_ANALYTICS_PATH, operatorPassportUrl, operatorRefreshOptions, resetOperatorRegistryPage } from '../lib/operatorAnalytics'
+import { currentOperatorRegistryUrl, OPERATOR_ANALYTICS_PATH, operatorChartUrl, operatorPassportUrl, operatorRefreshOptions, resetOperatorRegistryPage } from '../lib/operatorAnalytics'
 
 const PAGE_SIZE = 30
 const count = new Intl.NumberFormat('ru-RU')
 
 export default function OperatorAnalyticsPage() {
+  const [params] = useSearchParams()
+  const list = ['view', 'search', 'offset', 'date_from', 'date_to'].some(key => params.has(key))
+  return list ? <OperatorControlList /> : <OperatorHealthPanel />
+}
+
+function OperatorControlList() {
   const [params, setParams] = useSearchParams()
   const queryClient = useQueryClient()
   const previousImport = useRef<string | null | undefined>(undefined)
@@ -118,6 +125,7 @@ export default function OperatorAnalyticsPage() {
     <header className="page-heading operator-control-heading">
       <h1>На контроле</h1>
       <div className="operator-read-controls">
+        <Link className="btn-secondary" to={operatorChartUrl(params)}>К графику</Link>
         <OperatorRegistryStatus pinnedImport={importId} currentUrl={currentOperatorRegistryUrl(OPERATOR_ANALYTICS_PATH, params)} />
         <OperatorRefresh updatedAt={query.dataUpdatedAt} refreshing={query.isFetching} onRefresh={refresh} />
       </div>
@@ -140,7 +148,7 @@ export default function OperatorAnalyticsPage() {
 
     <div className="operator-views" role="group" aria-label="Что показать">
       {views.map(item => <button className="operator-view-button" type="button" key={item.id} aria-pressed={view === item.id}
-        onClick={() => { if (view !== item.id) update('view', item.id === 'attention' ? '' : item.id) }}>
+        onClick={() => { if (view !== item.id) update('view', item.id) }}>
         {item.label}{item.total !== undefined && <span className="mono">{count.format(item.total)}</span>}
       </button>)}
     </div>

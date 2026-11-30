@@ -410,6 +410,37 @@
 .operator-control-table .operator-animal-name { color: var(--ink); background: transparent; }
 .operator-control-table td, .operator-control-table th { vertical-align: top; }
 .operator-control-table td:last-child { white-space: nowrap; }
+.health-panel { display: grid; gap: .9rem; min-width: 0; padding: 1rem; }
+.health-panel-header, .health-panel-actions, .health-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem .85rem; }
+.health-panel-header, .health-toolbar { justify-content: space-between; }
+.health-panel-header p, .health-metric-caption { color: var(--quiet); font-size: .85rem; }
+.health-panel-header p { margin-top: .2rem; }
+.health-chart { margin: 0; min-width: 0; }
+.health-chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1rem; color: var(--quiet); font-size: .8rem; margin-bottom: .45rem; }
+.health-chart figcaption span:last-child { font-variant-numeric: tabular-nums; }
+.health-chart-scroll { overflow-x: auto; padding: .45rem 2px .25rem; }
+.health-chart-plot { --health-height: 11rem; display: grid; grid-template-columns: 2.7rem minmax(0, 1fr); min-width: calc(2.7rem + var(--health-days) * 1.62rem); }
+.health-chart-axis { height: var(--health-height); display: flex; flex-direction: column; justify-content: space-between; padding-right: .5rem; color: var(--quiet); font-size: .72rem; text-align: right; line-height: 1; }
+.health-chart-axis span:first-child { transform: translateY(-50%); }
+.health-chart-axis span:last-child { transform: translateY(50%); }
+.health-chart-days { display: grid; grid-template-columns: repeat(var(--health-days), minmax(0, 1fr)); background: linear-gradient(var(--line) 1px, transparent 1px) top / 100% calc(var(--health-height) / 4) repeat-y; }
+.health-chart-day { display: grid; grid-template-rows: var(--health-height) 1.35rem; min-width: 0; color: var(--quiet); font-size: .72rem; }
+.health-chart-day:focus-visible { outline: 2px solid var(--forest); outline-offset: -2px; border-radius: .25rem; }
+.health-chart-day time { overflow: visible; white-space: nowrap; margin-top: .3rem; background: #fff; }
+.health-chart-area { position: relative; display: block; border-bottom: 1px solid var(--line); }
+.health-chart-day:hover .health-chart-area, .health-chart-day[aria-pressed="true"] .health-chart-area { background: #dfeadb88; }
+.health-chart-bar { position: absolute; inset: auto 20% 0; height: var(--health-level); min-height: 2px; max-width: 2.4rem; margin-inline: auto; background: #4a7959; border-radius: .27rem .27rem 0 0; }
+.health-chart-dot { position: absolute; left: 50%; bottom: var(--health-level); transform: translate(-50%, 50%); width: .55rem; height: .55rem; border: 1px solid white; border-radius: 50%; background: #855c22; z-index: 2; }
+.health-chart-segment { position: absolute; inset: 0 auto 0 50%; width: 100%; background: #855c22; pointer-events: none; z-index: 1; clip-path: polygon(0 calc(100% - var(--health-level) - 1px), 100% calc(100% - var(--health-next) - 1px), 100% calc(100% - var(--health-next) + 1px), 0 calc(100% - var(--health-level) + 1px)); }
+.health-more { justify-self: start; }
+.health-details-summary { display: grid; gap: .45rem; padding: .7rem 1rem; border-bottom: 1px solid var(--line); color: var(--quiet); }
+.health-reasons { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; }
+.health-reasons div { display: flex; gap: .4rem; }
+.health-reasons dd { color: var(--ink); font-weight: 650; }
+.health-detail-totals { padding: .7rem 1rem; background: #f4f7f0; color: var(--quiet); font-size: .85rem; }
+.health-details-table { min-width: 36rem; }
+.health-details-table td, .health-details-table th { vertical-align: top; }
+.health-details-table ul { display: grid; gap: .35rem; }
 .operator-trend { margin: 0 1rem 1rem; border: 1px solid var(--line); border-radius: .8rem; padding: .85rem; display: grid; gap: .75rem; min-width: 0; }
 .operator-trend-heading, .operator-trend-links { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .45rem .7rem; }
 .operator-trend-heading h3 { display: flex; align-items: center; gap: .45rem; color: var(--forest); font-weight: 700; }
