@@ -36,7 +36,7 @@ export default function OperatorDateRange({ date, period, onDate, onPeriod }: {
   onPeriod: (period: Period) => void
 }) {
   const today = operatorFarmToday()
-  return <section className="date-control operator-date-picker" aria-label="Даты контроля">
+  return <section className="operator-date-picker" aria-label="Даты контроля">
     <div className="operator-date-modes">
       <label><span className="sr-only">Режим дат</span><select className="select" value={period ? 'period' : 'date'} onChange={event => {
         if (event.target.value === 'period') onPeriod(recentOperatorPeriod(operatorPeriodPresets[1]))

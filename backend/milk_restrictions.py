@@ -123,8 +123,9 @@ def animal_restrictions(events, at):
 
 
 def animal_restrictions_in_period(events, start, end):
-    """Use the recorded rules at the first possible overlap for each treatment."""
+    """Find confirmed overlaps and dated treatments that need clarification."""
     matches = []
+    needs_review = False
     for event in events:
         try:
             event_day = date.fromisoformat(event['event_date'])
@@ -136,8 +137,10 @@ def animal_restrictions_in_period(events, start, end):
         treatment = treatment_restriction(event, at)
         if treatment['status'] == 'restricted':
             matches.append(at)
+        if not needs_review and start.date() <= event_day and treatment_restriction(event, end)['status'] == 'needs_review':
+            needs_review = True
     if not matches:
-        return None
+        return {**animal_restrictions(events, end), 'restrictionAt': end.isoformat()} if needs_review else None
     # The link and displayed end describe the same animal snapshot at an evidenced instant.
     at = max(matches)
     visible = [event for event in events if not event['event_date'] or event['event_date'] <= at.date().isoformat()]

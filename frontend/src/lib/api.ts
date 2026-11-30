@@ -461,6 +461,7 @@ export interface MilkRestrictionListParams {
   import_id?: string;
   search?: string;
   status?: MilkRestrictionStatus;
+  attention_only?: boolean;
   group?: string;
   include_exited?: boolean;
   limit?: number;

@@ -1786,6 +1786,7 @@ def milk_restriction_list(
     at: str | None = Query(None), import_id: str | None = Query(None),
     date_from: str | None = Query(None), date_to: str | None = Query(None),
     status: str | None = Query(None), search: str | None = Query(None), group: str | None = Query(None),
+    attention_only: bool = Query(False),
     include_exited: bool = Query(False), limit: int = Query(50,ge=1,le=500), offset: int = Query(0,ge=0),
     user: dict = Depends(require_read),
 ):
@@ -1793,8 +1794,8 @@ def milk_restriction_list(
         _error(422,'INVALID_MILK_STATUS','Допустимы restricted, needs_review, no_recorded_restriction')
     period_start = None
     if date_from is not None or date_to is not None:
-        if at is not None or status not in (None, 'restricted'):
-            _error(422, 'INVALID_MILK_PERIOD_FILTER', 'За период доступны действовавшие ограничения по молоку. Укажите диапазон вместо даты среза.')
+        if at is not None or status == 'no_recorded_restriction':
+            _error(422, 'INVALID_MILK_PERIOD_FILTER', 'Укажите диапазон вместо даты среза. За период доступны ограничения и лечения, требующие уточнения.')
         try:
             period_start, moment = restriction_period(date_from, date_to)
         except (TypeError, ValueError, OverflowError):
@@ -1824,8 +1825,13 @@ def milk_restriction_list(
             items.append({**animal, 'animalStatus': animal['status'], **restriction})
         # Status is a milk restriction state; keep the herd's state separately.
         counts = {key:sum(a['status']==key for a in items) for key in MILK_RESTRICTION_STATUSES}
+        if attention_only:
+            items = [a for a in items if a['status'] != 'no_recorded_restriction']
+            items.sort(key=lambda a: a['status'] != 'restricted')
         if status:
             items = [a for a in items if a['status']==status]
+        elif period_start is not None and not attention_only:
+            items = [a for a in items if a['status']=='restricted']
         unassigned = db.execute("""SELECT COUNT(*) FROM events WHERE import_id=? AND type='treatment'
             AND record_status='active' AND (resolution_status!='resolved' OR animal_id IS NULL)
             AND (event_date<=? OR event_date IS NULL OR event_date='')""",(iid,moment.date().isoformat())).fetchone()[0]

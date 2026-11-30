@@ -154,8 +154,31 @@ class MilkRestrictions(unittest.TestCase):
         self.assertIsNone(row['until'])
         for params in [{'date_to': '2022-02-01'}, {'date_from': '20220101', 'date_to': '2022-02-01'},
             {'date_from': '2022-02-01', 'date_to': '2022-01-01'}, {**dates, 'date_to': '2099-01-01'},
-            {**dates, 'at': '2025-01-05T10:00:00+05:00'}, {**dates, 'status': 'needs_review'}]:
+            {**dates, 'at': '2025-01-05T10:00:00+05:00'}, {**dates, 'status': 'no_recorded_restriction'}]:
             self.assertEqual(self.client.get(endpoint, headers=self.roles['operator'], params=params).status_code, 422)
+
+    def test_attention_list_surfaces_uncertain_treatments_without_counting_confirmed_restrictions(self):
+        endpoint = '/api/milk-restrictions'
+        operator = self.roles['operator']
+        dates = {'date_from': '2022-01-01', 'date_to': '2022-01-15'}
+        for scope in (dates, {'at': '2022-01-15T09:00:00+05:00'}):
+            combined = self.client.get(endpoint, headers=operator, params={**scope, 'attention_only': 'true'})
+            self.assertEqual(combined.status_code, 200, combined.text)
+            result = combined.json()
+            self.assertEqual(result['total'], 1)
+            self.assertEqual(result['counts']['restricted'], 0)
+            self.assertEqual(result['counts']['needs_review'], 1)
+            row, = result['items']
+            self.assertEqual(row['status'], 'needs_review')
+            self.assertIsNone(row['until'])
+        review = self.client.get(endpoint, headers=operator, params={**dates, 'status': 'needs_review'}).json()
+        self.assertEqual(review['total'], 1)
+        self.assertEqual(self.state(review['items'][0]['restrictionAt'])['status'], 'needs_review')
+        confirmed = self.client.get(endpoint, headers=operator, params=dates).json()
+        self.assertEqual((confirmed['total'], confirmed['counts']['needs_review']), (0, 1))
+        outside = self.client.get(endpoint, headers=operator,
+            params={'date_from':'2022-02-01','date_to':'2022-02-02','attention_only':'true'}).json()
+        self.assertEqual(outside['total'], 0)
 
     def test_zero_is_known_but_absent_period_is_not_zero(self):
         self.assertEqual(self.review(milk_withhold_days=0).status_code,200)

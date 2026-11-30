@@ -15,6 +15,8 @@ test('login retains passport, tab, date, preview and fragment but rejects extern
   const path='/animals?animalId=cow&tab=health&as_of=2026-11-28#history'
   assert.equal(loginDestination(path),path)
   assert.equal(loginDestination('/imports?preview=token'),'/imports?preview=token')
+  const operatorPeriod='/operator/analytics?date_from=2021-11-30&date_to=2026-11-30&view=review'
+  assert.equal(loginDestination(operatorPeriod),operatorPeriod)
   for (const path of ['https://outside.example','//outside.example','/\\outside.example','/login?next=/login','/unknown','/animals\r\nLocation:x']) assert.equal(loginDestination(path),'/')
 })
 
