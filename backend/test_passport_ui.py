@@ -3,11 +3,12 @@ import gc
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 import db
 import main
@@ -33,6 +34,25 @@ def fixture(path):
 
 
 class PassportUIRegression(unittest.TestCase):
+    def test_passport_marks_fallback_snapshot_outside_selected_registry(self):
+        other_file = Path(self.directory.name) / "other-registry.xlsx"
+        fixture(other_file)
+        with closing(load_workbook(other_file)) as workbook:
+            registry = workbook["Реестр"]
+            registry.delete_rows(2, registry.max_row - 1)
+            registry.append(["9001", "KZ9001", "Лира", "в стаде", "Группа 1"])
+            workbook.save(other_file)
+        other_import = import_workbook(other_file)
+
+        url = f"/api/animals/{self.animal}"
+        original = self.client.get(url, headers=self.headers, params={"import_id": self.import_id})
+        other = self.client.get(url, headers=self.headers, params={"import_id": other_import})
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(other.status_code, 200)
+        self.assertIs(original.json()["inSelectedRegistry"], True)
+        self.assertIs(other.json()["inSelectedRegistry"], False)
+        self.assertEqual(other.json()["identity"]["name"], original.json()["identity"]["name"])
+
     def test_unicode_search_matches_cyrillic_case_and_preserves_display(self):
         for search in ('Зорька','зорька','ЗОРЬКА'):
             response=self.client.get('/api/animals',params={'search':search},headers=self.headers)

@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Activity } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { getLactations, type EventItem } from '../lib/api'
-import { describeOperatorMilkHistory, loadOperatorLactation, type MilkPoint } from '../lib/operatorAnalytics'
+import { describeOperatorMilkHistory, loadOperatorLactation, operatorRefreshOptions, type MilkPoint } from '../lib/operatorAnalytics'
 import { dateLabel } from '../lib/presentation'
 import RequestFeedback from './RequestFeedback'
 
@@ -47,6 +47,7 @@ export default function OperatorMilkHistory({ animalId, importId, asOf, period, 
   onHistory: (event: EventItem) => void
 }) {
   const query = useQuery({
+    ...operatorRefreshOptions,
     queryKey: ['animal-events', animalId, 'operator-milk-trend', importId, asOf, period],
     queryFn: () => loadOperatorLactation(offset => getLactations(animalId, {
       import_id: importId, as_of: asOf, period_id: period, offset, limit: 200,
@@ -73,7 +74,8 @@ export default function OperatorMilkHistory({ animalId, importId, asOf, period, 
       </div>
     </div>
     {query.isPending && <p role="status">Загрузка динамики…</p>}
-    {query.isError && <RequestFeedback message="Не удалось загрузить динамику." error={query.error} onRetry={() => void query.refetch()} />}
+    {query.isError && <RequestFeedback message={data ? 'Не удалось обновить динамику. Показаны последние полученные данные.' : 'Не удалось загрузить динамику.'}
+      error={query.error} onRetry={() => void query.refetch()} />}
     {data && <>
       {combined && <p className="operator-observation"><strong>Проверьте показатели молока</strong> · {dateLabel(milk.latest.date)} надой ниже медианы, а соматические клетки выше предыдущего замера.</p>}
       <div className="operator-metrics">

@@ -377,6 +377,14 @@
 .milk-list-table { min-width: 39rem; }
 .milk-list-table td, .milk-list-table th { vertical-align: top; }
 .operator-control .page-heading p { margin-top: .3rem; color: var(--quiet); }
+.operator-read-controls, .operator-refresh, .operator-registry-context { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem .7rem; }
+.operator-refresh { justify-content: flex-end; color: var(--quiet); font-size: .8rem; }
+.operator-refresh time { font-variant-numeric: tabular-nums; }
+.passport-identity .operator-refresh { justify-content: flex-start; margin: .55rem 0; }
+.operator-registry-current { color: var(--quiet); font-size: .85rem; }
+.operator-registry-context { padding: .55rem .75rem; background: #f5f7f2; border: 1px solid var(--line); border-radius: .55rem; font-size: .85rem; }
+.operator-registry-context--notice { background: #fff5dd; border-color: #ecd99f; color: #68490d; }
+.operator-passport-registry { margin: -.3rem 0 .65rem; }
 .operator-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(12rem, 16rem); align-items: center; gap: .75rem; padding: .85rem; }
 .operator-control-table { min-width: 46rem; }
 .operator-control-table .operator-animal-name { color: var(--ink); background: transparent; }

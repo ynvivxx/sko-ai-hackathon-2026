@@ -866,6 +866,7 @@ def animal_detail(
 
         return {
             "id": animal_id,
+            "inSelectedRegistry": bool(snapshot and snapshot.get("import_id") == iid),
             "fieldVersion": field_version(snapshot),
             "parentReferences": parent_references(db,snapshot,iid),
             "registrySources": list(source_records.values()),

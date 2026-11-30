@@ -5,7 +5,7 @@ import MilkStatusBadge from '../components/MilkStatusBadge'
 import RequestFeedback from '../components/RequestFeedback'
 import { useAuth } from '../contexts/AuthContext'
 import { getMilkRestrictions } from '../lib/api'
-import { formatMilkTime, loadMilkPage, MILK_END_UNKNOWN, MILK_LABELS, MILK_STATUSES } from '../lib/milkRestrictions'
+import { formatMilkTime, loadMilkPage, milkReferenceAt, MILK_END_UNKNOWN, MILK_LABELS, MILK_STATUSES } from '../lib/milkRestrictions'
 import { NOT_SPECIFIED } from '../lib/presentation'
 
 const PAGE_SIZE = 30
@@ -13,7 +13,9 @@ const count = new Intl.NumberFormat('ru-RU')
 
 export default function MilkRestrictionsPage() {
   const { user } = useAuth()
+  const operator = user?.role === 'operator'
   const [params, setParams] = useSearchParams()
+  const asOf = operator ? params.get('as_of') || undefined : undefined
   const requestedStatus = params.get('status')
   const status = MILK_STATUSES.find(value => value === requestedStatus)
   const search = params.get('search') ?? ''
@@ -23,6 +25,7 @@ export default function MilkRestrictionsPage() {
     search: search || undefined,
     status,
     import_id: params.get('import_id') || undefined,
+    at: milkReferenceAt(asOf),
     include_exited: params.get('include_exited') === 'true',
     limit: PAGE_SIZE,
     offset,
@@ -32,6 +35,9 @@ export default function MilkRestrictionsPage() {
     queryFn: () => loadMilkPage(getMilkRestrictions, filters),
   })
   const page = query.data
+  const linkedImport = operator ? filters.import_id : page?.importId
+  const linkedDate = operator ? asOf : page?.at.slice(0, 10)
+  const linkContext = { ...(linkedImport ? { import_id: linkedImport } : {}), ...(linkedDate ? { as_of: linkedDate } : {}) }
 
   function update(key: string, value?: string) {
     const next = new URLSearchParams(params)
@@ -66,7 +72,7 @@ export default function MilkRestrictionsPage() {
       <strong>Лечения без подтверждённой привязки · {count.format(page.unassignedTreatments)}</strong>
       <details className="disclosure"><summary>Подробнее</summary>
         <p>Эти записи относятся к импорту. Без подтверждения их нельзя отнести к конкретному животному.</p>
-        <Link className="text-action" to={'/issues?' + new URLSearchParams({unassigned_treatments: 'true', ...(page.importId ? {import_id: page.importId} : {}), as_of: page.at.slice(0,10)})}>
+        <Link className="text-action" to={'/issues?' + new URLSearchParams({ unassigned_treatments: 'true', ...linkContext })}>
           {user?.role === 'zootechnician' ? 'Проверить привязки' : 'Посмотреть записи'}
         </Link>
       </details>
@@ -80,8 +86,7 @@ export default function MilkRestrictionsPage() {
         <table className="tbl milk-list-table">
           <thead><tr><th scope="col">Инв. номер</th><th scope="col">ИНЖ</th><th scope="col">Кличка</th><th scope="col">Состояние ограничения</th><th scope="col">Срок</th></tr></thead>
           <tbody>{page.items.map(animal => {
-            const link = new URLSearchParams({ animalId: animal.id, tab: 'health', as_of: page.at.slice(0, 10) })
-            if (page.importId) link.set('import_id', page.importId)
+            const link = new URLSearchParams({ animalId: animal.id, tab: 'health', ...linkContext })
             return <tr key={animal.id}>
               <td className="mono">{animal.inventoryNumber || NOT_SPECIFIED}</td>
               <td className="mono">{animal.inj || NOT_SPECIFIED}</td>

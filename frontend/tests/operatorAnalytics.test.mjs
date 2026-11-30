@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 const source = await readFile(new URL('../src/lib/operatorAnalytics.ts', import.meta.url), 'utf8')
-const { describeOperatorMilkHistory, loadOperatorLactation, operatorControlReturn } =
+const { describeOperatorMilkHistory, loadOperatorLactation, operatorControlReturn, operatorPassportUrl, currentOperatorRegistryUrl, resetOperatorRegistryPage } =
   await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(source)).toString('base64'))
 const period = '2026-06-01'
 const asOf = '2026-11-30'
@@ -106,4 +106,26 @@ test('the return target restores the search, page, cutoff and selected animal on
   assert.deepEqual(Object.fromEntries(destination.searchParams), {
     view: 'registry', search: '701', offset: '30', as_of: '2026-11-28', import_id: 'one', animalId: 'a',
   })
+})
+
+test('opening and returning from a live passport only keeps an explicitly requested date or import', () => {
+  const live = new URL(operatorPassportUrl(new URLSearchParams('view=registry&search=701&offset=30'), 'a', 'milk'), 'https://test.local')
+  assert.deepEqual(Object.fromEntries(live.searchParams), {
+    animalId: 'a', tab: 'milk', control: 'view=registry&search=701&offset=30&animalId=a',
+  })
+  const historical = new URL(operatorPassportUrl(new URLSearchParams('as_of=2026-11-27&import_id=one&offset=30'), 'a', 'health'), 'https://test.local')
+  assert.equal(historical.searchParams.get('as_of'), '2026-11-27')
+  assert.equal(historical.searchParams.get('import_id'), 'one')
+  const back = new URL(operatorControlReturn(historical.searchParams.get('control')), historical)
+  assert.deepEqual(Object.fromEntries(back.searchParams), { offset: '30', as_of: '2026-11-27', import_id: 'one', animalId: 'a' })
+})
+
+test('moving to the active registry keeps the date and search while discarding the old selection and pages', () => {
+  const params = new URLSearchParams('view=registry&search=701&as_of=2026-11-27&import_id=one&offset=30&event_offset=60&animalId=a&tab=milk&lactation=2026-01-01&lactation_offset=30&history=all&control=import_id%3Done')
+  const destination = new URL(currentOperatorRegistryUrl('/operator/analytics', params), 'https://test.local')
+  assert.deepEqual(Object.fromEntries(destination.searchParams), { view: 'registry', search: '701', as_of: '2026-11-27' })
+  assert.equal(resetOperatorRegistryPage(params).get('import_id'), 'one')
+  const missing = new URL(operatorControlReturn('view=registry&search=701&as_of=2026-11-27&import_id=one&offset=30&animalId=a', true), 'https://test.local')
+  assert.deepEqual(Object.fromEntries(missing.searchParams), { view: 'registry', search: '701', as_of: '2026-11-27', import_id: 'one' })
+  assert.equal(params.get('offset'), '30')
 })

@@ -4,6 +4,7 @@ import { Droplets } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { getAnimalMilkRestrictions, getEventHistory, type MilkTreatment } from '../lib/api'
 import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN, MILK_REASONS, MILK_STATUSES } from '../lib/milkRestrictions'
+import { operatorRefreshOptions } from '../lib/operatorAnalytics'
 import { dateLabel, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 import ManualEventDialog from './ManualEventDialog'
 import MilkReviewDialog from './MilkReviewDialog'
@@ -65,6 +66,7 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, showA
   const [notice, setNotice] = useState('')
   const at = milkReferenceAt(asOf)
   const query = useQuery({
+    ...(user?.role === 'operator' ? operatorRefreshOptions : {}),
     queryKey: ['milk-restrictions', 'animal', animal.id, importId, at],
     queryFn: () => getAnimalMilkRestrictions(animal.id, { import_id: importId, at }),
   })
@@ -84,7 +86,8 @@ export default function PassportMilkRestrictions({ animal, importId, asOf, showA
 
   return <section className={'passport-priority passport-milk' + (data?.status === 'restricted' ? ' passport-priority--restricted' : data?.status === 'needs_review' ? ' passport-priority--review' : '')}
     aria-label="Ограничения по молоку">
-    {query.error && <RequestFeedback message="Не удалось проверить ограничения по молоку." error={query.error} onRetry={() => void query.refetch()} />}
+    {query.error && <RequestFeedback message={data ? 'Не удалось обновить ограничения по молоку. Показаны последние полученные данные.' : 'Не удалось проверить ограничения по молоку.'}
+      error={query.error} onRetry={() => void query.refetch()} />}
     {data && <>
       <h3 className="passport-priority-title"><Droplets size={18} aria-hidden="true" /><MilkStatusBadge status={data.status} /></h3>
       {data.status === 'restricted' && <>

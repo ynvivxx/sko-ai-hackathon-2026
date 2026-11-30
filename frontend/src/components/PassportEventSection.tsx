@@ -8,6 +8,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { canChangeEvent } from '../lib/roles'
 import ManualEventDialog, { type ManualEventAction } from './ManualEventDialog'
 import { eventPageMatches, type PassportEventTab } from '../lib/passportSections'
+import { operatorRefreshOptions } from '../lib/operatorAnalytics'
 import { dateLabel, EVENT_LABELS, eventFacts, eventFieldLabel, eventNumericIssues, MILK_COLUMNS, milkValues, NOT_SPECIFIED, type AnimalChoice } from '../lib/presentation'
 
 const EVENTS_PER_PAGE = 30
@@ -86,7 +87,7 @@ export function EventsTable({ items, milk, label, onSource, role, onAction }: {
   </div>
 }
 
-export default function PassportEventSection({ animal, importId, asOf, tab, offset, onOffset, onSource }: {
+export default function PassportEventSection({ animal, importId, asOf, tab, offset, onOffset, onSource, onDraftChange }: {
   animal: AnimalChoice
   importId?: string
   asOf?: string
@@ -94,6 +95,7 @@ export default function PassportEventSection({ animal, importId, asOf, tab, offs
   offset: number
   onOffset: (offset: number) => void
   onSource: (id: string) => void
+  onDraftChange?: (open: boolean) => void
 }) {
   const { user } = useAuth()
   const [params, setParams] = useSearchParams()
@@ -104,6 +106,7 @@ export default function PassportEventSection({ animal, importId, asOf, tab, offs
   const animalId = animal.id
   const filter = tab.types.length === 2 ? { event_types: tab.types } : { event_type: tab.types[0] }
   const query = useQuery({
+    ...(user?.role === 'operator' ? operatorRefreshOptions : {}),
     queryKey: ['animal-events', animalId, tab.key, offset, importId, 'include-cancelled', cutoff],
     queryFn: () => getAnimalEvents(animalId, { ...filter, import_id: importId, as_of: cutoff, newest_first: true, include_cancelled: true, limit: EVENTS_PER_PAGE, offset }),
   })
@@ -126,11 +129,11 @@ export default function PassportEventSection({ animal, importId, asOf, tab, offs
       </div>
     </div>
     {query.isLoading && <p className="section-note" role="status">Загрузка событий…</p>}
-    {query.error && <div className="section-note"><RequestFeedback message="Не удалось загрузить события." error={query.error} onRetry={() => void query.refetch()} /></div>}
+    {query.error && <div className="section-note"><RequestFeedback message={page ? 'Не удалось обновить события. Показаны последние полученные данные.' : 'Не удалось загрузить события.'} error={query.error} onRetry={() => void query.refetch()} /></div>}
     {invalidPage && <div className="section-note"><p role="alert" className="text-err-text">Сервер вернул события вне выбранного раздела.</p><button className="btn-secondary mt-2" onClick={() => void query.refetch()}>Повторить</button></div>}
     {notice && <p className="manual-event-notice" role="status">{notice}</p>}
     {page && page.items.length > 0 && <EventsTable items={page.items} label={tab.label} milk={tab.key === 'milk'} onSource={onSource}
-      role={user?.role} onAction={next => { setNotice(''); setAction(next) }} />}
+      role={user?.role} onAction={next => { setNotice(''); setAction(next); onDraftChange?.(next.kind !== 'history') }} />}
     {page && page.items.length === 0 && <p className="section-note">{offset > 0 ? 'На этой странице записей нет.' : 'В этом разделе записей нет.'}</p>}
     {page && (offset > 0 || total > EVENTS_PER_PAGE) && <div className="pager">
       <span>{page.items.length ? number.format(offset + 1) + '–' + number.format(offset + page.items.length) + ' из ' + number.format(total) : 'Всего записей: ' + number.format(total)}</span>
@@ -138,6 +141,7 @@ export default function PassportEventSection({ animal, importId, asOf, tab, offs
         <button className="btn-secondary" disabled={offset + EVENTS_PER_PAGE >= total} onClick={() => onOffset(offset + EVENTS_PER_PAGE)}>Далее</button></div>
     </div>}
     {action && <ManualEventDialog key={action.kind + ':' + action.event.id} action={action} animal={animal} role={user?.role}
-      onClose={() => setAction(null)} onSaved={message => { setAction(null); setNotice(message) }} />}
+      onClose={() => { setAction(null); onDraftChange?.(false) }}
+      onSaved={message => { setAction(null); setNotice(message); onDraftChange?.(false) }} />}
   </section>
 }

@@ -7,11 +7,13 @@ import { getHerdSummary } from '../lib/api'
 import { dateLabel } from '../lib/presentation'
 import RegistryEmptyState from '../components/RegistryEmptyState'
 import RequestFeedback from '../components/RequestFeedback'
+import { useAuth } from '../contexts/AuthContext'
 
 const numbers = new Intl.NumberFormat('ru-KZ')
 const importedAt = new Intl.DateTimeFormat('ru-KZ', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Almaty' })
 
 export default function HerdPage() {
+  const { user } = useAuth()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [allGroups, setAllGroups] = useState(false)
@@ -24,9 +26,10 @@ export default function HerdPage() {
 
   const animalUrl = (filters: Record<string, string> = {}) => {
     const searchParams = new URLSearchParams(filters)
-    const cutoff = summary?.asOfDate ?? asOf
+    const cutoff = user?.role === 'operator' ? asOf : summary?.asOfDate ?? asOf
+    const dataset = user?.role === 'operator' ? importId : summary?.importId
     if (cutoff) searchParams.set('as_of', cutoff)
-    if (summary?.importId) searchParams.set('import_id', summary.importId)
+    if (dataset) searchParams.set('import_id', dataset)
     return searchParams.size ? '/animals?' + searchParams : '/animals'
   }
 

@@ -2,16 +2,55 @@ import type { EventItem, LactationResponse } from './api'
 
 export const OPERATOR_ANALYTICS_PATH = '/operator/analytics'
 const controlParameters = ['view', 'search', 'offset', 'as_of', 'import_id', 'animalId'] as const
+export const operatorRefreshOptions = {
+  staleTime: 0,
+  refetchInterval: 15_000,
+  refetchIntervalInBackground: false,
+  refetchOnWindowFocus: 'always',
+  refetchOnMount: 'always',
+} as const
 
-export function operatorControlReturn(value: string | null) {
-  if (value === null) return undefined
-  const source = new URLSearchParams(value)
+function controlQuery(source: URLSearchParams) {
   const query = new URLSearchParams()
   for (const key of controlParameters) {
     const value = source.get(key)
     if (value) query.set(key, value)
   }
-  return OPERATOR_ANALYTICS_PATH + (query.size ? '?' + query : '')
+  return query
+}
+
+export function operatorControlReturn(value: string | null, resetSelection = false) {
+  if (value === null) return undefined
+  const query = controlQuery(new URLSearchParams(value))
+  return operatorScreenUrl(OPERATOR_ANALYTICS_PATH, resetSelection ? resetOperatorRegistryPage(query) : query)
+}
+
+function operatorScreenUrl(path: string, params: URLSearchParams) {
+  return path + (params.size ? '?' + params : '')
+}
+
+export function operatorPassportUrl(params: URLSearchParams, animalId: string, tab: 'milk' | 'health') {
+  const passport = new URLSearchParams({ animalId, tab })
+  for (const key of ['as_of', 'import_id']) {
+    const value = params.get(key)
+    if (value) passport.set(key, value)
+  }
+  const back = controlQuery(params)
+  back.set('animalId', animalId)
+  passport.set('control', back.toString())
+  return operatorScreenUrl('/animals', passport)
+}
+
+export function resetOperatorRegistryPage(params: URLSearchParams) {
+  const next = new URLSearchParams(params)
+  for (const key of ['offset', 'animalId', 'tab', 'event_offset', 'lactation', 'lactation_offset', 'history', 'control']) next.delete(key)
+  return next
+}
+
+export function currentOperatorRegistryUrl(path: '/animals' | typeof OPERATOR_ANALYTICS_PATH, params: URLSearchParams) {
+  const next = resetOperatorRegistryPage(params)
+  next.delete('import_id')
+  return operatorScreenUrl(path, next)
 }
 
 type Reading = { value: number | null; status: 'valid' | 'missing' | 'invalid' }

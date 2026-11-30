@@ -1,18 +1,25 @@
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Search } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import DateInput from '../components/DateInput'
 import MilkStatusBadge from '../components/MilkStatusBadge'
 import RequestFeedback from '../components/RequestFeedback'
+import OperatorRefresh from '../components/OperatorRefresh'
+import OperatorRegistryStatus, { OPERATOR_ACTIVE_REGISTRY_KEY } from '../components/OperatorRegistryStatus'
 import { getAnimals, getMilkRestrictions } from '../lib/api'
 import { formatMilkTime, milkReferenceAt, MILK_END_UNKNOWN } from '../lib/milkRestrictions'
 import { NOT_SPECIFIED } from '../lib/presentation'
+import { currentOperatorRegistryUrl, OPERATOR_ANALYTICS_PATH, operatorPassportUrl, operatorRefreshOptions, resetOperatorRegistryPage } from '../lib/operatorAnalytics'
 
 const PAGE_SIZE = 30
 const count = new Intl.NumberFormat('ru-RU')
 
 export default function OperatorAnalyticsPage() {
   const [params, setParams] = useSearchParams()
+  const queryClient = useQueryClient()
+  const previousImport = useRef<string | null | undefined>(undefined)
+  const [changedRegistry, setChangedRegistry] = useState(false)
   const registry = params.get('view') === 'registry'
   const search = params.get('search') ?? ''
   const asOf = params.get('as_of') || undefined
@@ -23,11 +30,13 @@ export default function OperatorAnalyticsPage() {
   const at = milkReferenceAt(asOf)
   const common = { import_id: importId, search: search || undefined, limit: PAGE_SIZE, offset }
   const restrictionQuery = useQuery({
+    ...operatorRefreshOptions,
     queryKey: ['milk-restrictions', 'operator-control', common, at],
     queryFn: () => getMilkRestrictions({ ...common, status: 'restricted', at }),
     enabled: !registry,
   })
   const registryQuery = useQuery({
+    ...operatorRefreshOptions,
     queryKey: ['animals', 'operator-control', common, asOf],
     queryFn: () => getAnimals({ ...common, as_of: asOf }),
     enabled: registry,
@@ -36,6 +45,21 @@ export default function OperatorAnalyticsPage() {
   const page = query.data
   const restrictionPage = registry ? undefined : restrictionQuery.data
   const date = asOf ?? (registry ? registryQuery.data?.asOfDate : restrictionPage?.at.slice(0, 10))
+
+  useEffect(() => {
+    if (importId) {
+      previousImport.current = undefined
+      setChangedRegistry(false)
+      return
+    }
+    if (!page || query.isFetching || query.isError) return
+    const changed = previousImport.current !== undefined && previousImport.current !== page.importId
+    previousImport.current = page.importId
+    if (changed) setChangedRegistry(true)
+    if ((changed && (offset > 0 || selected)) || (offset > 0 && offset >= page.total)) {
+      setParams(previous => resetOperatorRegistryPage(previous), { replace: true })
+    }
+  }, [importId, offset, page, query.isError, query.isFetching, selected, setParams])
 
   function update(key: string, value: string) {
     const next = new URLSearchParams(params)
@@ -48,21 +72,9 @@ export default function OperatorAnalyticsPage() {
     setParams(next)
   }
 
-  function passportUrl(animalId: string, tab: 'milk' | 'health') {
-    const passport = new URLSearchParams({ animalId, tab })
-    const back = new URLSearchParams(params)
-    back.set('animalId', animalId)
-    if (date) {
-      passport.set('as_of', date)
-      back.set('as_of', date)
-    }
-    const dataset = page?.importId ?? importId
-    if (dataset) {
-      passport.set('import_id', dataset)
-      back.set('import_id', dataset)
-    }
-    passport.set('control', back.toString())
-    return '/animals?' + passport
+  function refresh() {
+    void query.refetch({ cancelRefetch: false })
+    if (importId) void queryClient.refetchQueries({ queryKey: OPERATOR_ACTIVE_REGISTRY_KEY, type: 'active' }, { cancelRefetch: false })
   }
 
   return <div className="dashboard operator-control">
@@ -72,6 +84,11 @@ export default function OperatorAnalyticsPage() {
         <DateInput aria-label="Дата среза" value={date ?? ''} onValueChange={value => update('as_of', value)} />
       </label>
     </header>
+    <div className="operator-read-controls">
+      <OperatorRegistryStatus pinnedImport={importId} currentUrl={currentOperatorRegistryUrl(OPERATOR_ANALYTICS_PATH, params)} />
+      <OperatorRefresh updatedAt={query.dataUpdatedAt} refreshing={query.isFetching} onRefresh={refresh} />
+    </div>
+    {!importId && changedRegistry && <p className="section-note operator-registry-context" role="status">Загружен новый активный реестр.</p>}
 
     <section className="panel operator-filters" aria-label="Фильтры контроля">
       <form className="registry-search" key={search} role="search" onSubmit={event => {
@@ -92,7 +109,7 @@ export default function OperatorAnalyticsPage() {
     </section>
 
     {query.isPending && <p className="panel section-note" role="status">Загрузка записей…</p>}
-    {query.error && <div className="panel section-note"><RequestFeedback message="Не удалось загрузить записи." error={query.error} onRetry={() => void query.refetch()} /></div>}
+    {query.error && <div className="panel section-note"><RequestFeedback message={page ? 'Не удалось обновить. Показаны последние полученные данные.' : 'Не удалось загрузить записи.'} error={query.error} onRetry={refresh} /></div>}
     {page && <section className="panel" aria-label={registry ? 'Животные в реестре' : 'Действующие ограничения'}>
       <div className="panel-heading"><h2>{registry ? 'Животные в реестре' : 'Действующие ограничения'}</h2>
         <p className="text-sm text-text-secondary">Животных · {count.format(page.total)}</p>
@@ -100,8 +117,8 @@ export default function OperatorAnalyticsPage() {
       {!registry && restrictionPage && restrictionPage.unassignedTreatments > 0 && <p className="section-note text-sm">
         Лечения без подтверждённой привязки · {count.format(restrictionPage.unassignedTreatments)}.{' '}
         <Link className="text-action" to={'/issues?' + new URLSearchParams({
-          unassigned_treatments: 'true', as_of: restrictionPage.at.slice(0, 10),
-          ...(restrictionPage.importId ? { import_id: restrictionPage.importId } : {}),
+          unassigned_treatments: 'true', ...(asOf ? { as_of: asOf } : {}),
+          ...(importId ? { import_id: importId } : {}),
         })}>Посмотреть записи</Link>
       </p>}
       {page.items.length === 0
@@ -117,9 +134,9 @@ export default function OperatorAnalyticsPage() {
               <td>{animal.currentGroup || NOT_SPECIFIED}</td>
               {'until' in animal && <td>
                 <MilkStatusBadge status={animal.status} />
-                <Link className="text-action block mt-1" to={passportUrl(animal.id, 'health')}>{animal.until ? formatMilkTime(animal.until) : MILK_END_UNKNOWN}</Link>
+                <Link className="text-action block mt-1" to={operatorPassportUrl(params, animal.id, 'health')}>{animal.until ? formatMilkTime(animal.until) : MILK_END_UNKNOWN}</Link>
               </td>}
-              <td><Link className="text-action" to={passportUrl(animal.id, 'milk')} aria-label={'Открыть паспорт ' + (animal.name || animal.inventoryNumber || animal.inj || 'животного')}>Открыть паспорт</Link></td>
+              <td><Link className="text-action" to={operatorPassportUrl(params, animal.id, 'milk')} aria-label={'Открыть паспорт ' + (animal.name || animal.inventoryNumber || animal.inj || 'животного')}>Открыть паспорт</Link></td>
             </tr>)}</tbody>
           </table>
         </div>}

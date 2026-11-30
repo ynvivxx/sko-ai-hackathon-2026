@@ -210,6 +210,7 @@ export function getAnimals(params: {
 
 export interface AnimalPassport {
   id: string;
+  inSelectedRegistry?: boolean;
   fieldVersion: string;
   registrySources?: Array<{id:number;sheet:string;row:number}>;
   parentReferences?: Record<'mother' | 'father', { raw: string | null; display: string | null; status: string; candidateCount: number; confirmed: boolean; candidates: Array<{id:string;label:string;kind:string}> }>;
